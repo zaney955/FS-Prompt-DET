@@ -32,6 +32,31 @@ Multi-GPU training with `torchrun`:
 conda run -n yolov11 torchrun --nproc_per_node=4 train.py --config configs/Shanghai4C.toml
 ```
 
+Generate random prompt sets from a txt file or image directory:
+
+```bash
+conda run -n yolov11 python make_prompt_sets.py \
+  --input /path/to/train.txt \
+  --labels-dir /path/to/labels \
+  --output-dir ./prompt_sets \
+  --num-sets 20 \
+  --config configs/Shanghai4C.toml
+```
+
+Run batch prompt detection with a prompt set:
+
+```bash
+conda run -n yolov11 python prompt_detect.py \
+  --input /path/to/val.txt \
+  --prompt-set ./prompt_sets/prompt_set_0000.json \
+  --config configs/Shanghai4C.toml \
+  --weights ./outputs/Shanghai4C/exp11/best.pt \
+  --output ./outputs/prompt_detect/results.jsonl \
+  --vis-dir ./outputs/prompt_detect/vis \
+  --batch-size 1 \
+  --amp
+```
+
 ## Notes
 
 - The current baseline is a two-stage prompt-conditioned detector, not the earlier dense one-stage prototype.
