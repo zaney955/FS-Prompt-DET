@@ -36,10 +36,12 @@ class PromptMemory:
 class EpisodePrediction:
     pred_boxes: torch.Tensor
     pred_boxes_xyxy: torch.Tensor
+    proposal_centers: torch.Tensor
+    proposal_level_ids: torch.Tensor
     objectness_logits: torch.Tensor
     class_logits: torch.Tensor
+    no_match_logit: torch.Tensor
     global_logits: torch.Tensor
     local_logits: torch.Tensor
     scores: torch.Tensor
     prompt_memory: PromptMemory
-

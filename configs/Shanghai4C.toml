@@ -51,15 +51,18 @@ class_names = [
 [episode]
 image_size = 640
 min_prompt_classes = 1
-max_prompt_classes = 10
+max_prompt_classes = 4
 prompt_instances_per_class = 2
-query_negative_prob = 0.25
+query_negative_prob = 0.1
 min_class_instances = 4
 max_objects_per_image = 6
 seed = 13
 
 [model]
 image_size = 640
+backbone_name = "resnet18"
+backbone_pretrained = true
+backbone_trainable_stages = 3
 patch_size = 16
 hidden_dim = 256
 backbone_depth = 4
@@ -73,9 +76,9 @@ dropout = 0.1
 
 [train]
 epochs = 100
-batch_size = 2
+batch_size = 4
 steps_per_epoch = 20
-eval_steps = 10
+eval_steps = 20
 lr = 0.0002
 weight_decay = 0.0001
 grad_clip_norm = 1.0
@@ -84,8 +87,11 @@ gpu_ids = "1,2,3"
 amp_enabled = true
 amp_dtype = "float16"
 ddp_find_unused_parameters = true
-output_dir = "./outputs/Shanghai4C/exp1"
+eval_score_threshold = 0.05
+eval_nms_iou_threshold = 0.5
+eval_topk_per_class = 100
+output_dir = "./outputs/Shanghai4C/exp7"
 resume = ""
-auto_resume = true
-log_interval = 10
-num_workers = 0
+auto_resume = false
+log_interval = 2
+num_workers = 4

@@ -60,16 +60,26 @@ def maybe_prewarm_resize_cache(config: AppConfig, device: torch.device) -> None:
     if not config.dataset.resize_cache_enabled:
         return
     if is_main_process():
+        print(
+            f"[startup] collecting cache image list from {config.dataset.train_list} and {config.dataset.val_list}",
+            flush=True,
+        )
         image_paths = collect_unique_image_paths([config.dataset.train_list, config.dataset.val_list])
+        print(
+            f"[startup] prewarming resize cache for {len(image_paths)} images into {config.dataset.resize_cache_dir}",
+            flush=True,
+        )
         stats = prewarm_resize_cache(
             image_paths=image_paths,
             cache_root=config.dataset.resize_cache_dir,
             image_size=config.episode.image_size,
             num_workers=config.dataset.resize_cache_num_workers,
+            show_progress=True,
         )
         print(
             f"resize_cache dir={config.dataset.resize_cache_dir} imgsz={config.episode.image_size} "
-            f"total={stats['total']} hits={stats['hits']} misses={stats['misses']} errors={stats['errors']}"
+            f"total={stats['total']} hits={stats['hits']} misses={stats['misses']} errors={stats['errors']}",
+            flush=True,
         )
     if distributed_enabled():
         barrier(device)
@@ -89,13 +99,22 @@ def main() -> None:
     args = parse_args()
     config = load_app_config(args.config)
     visible_gpu_ids = configure_visible_gpus(config.train.gpu_ids)
+    print(f"[startup] parsed config={args.config} visible_gpu_ids={visible_gpu_ids}", flush=True)
     device, local_rank = setup_distributed(config.train.device)
+    if is_main_process():
+        print(
+            f"[startup] distributed initialized world_size={get_world_size()} device={device} local_rank={local_rank}",
+            flush=True,
+        )
     seed_everything(config.episode.seed + get_rank())
     output_dir = Path(config.train.output_dir)
     if is_main_process():
         output_dir.mkdir(parents=True, exist_ok=True)
         snapshot_config(args.config, output_dir)
+        print(f"[startup] output_dir={output_dir}", flush=True)
     maybe_prewarm_resize_cache(config, device)
+    if is_main_process():
+        print("[startup] building episodic datasets", flush=True)
     train_dataset, eval_dataset = build_datasets(config)
     train_sampler = None
     if distributed_enabled():
@@ -126,6 +145,11 @@ def main() -> None:
             pin_memory=device.type == "cuda",
         )
 
+    if is_main_process():
+        print(
+            f"[startup] building model backbone={config.model.backbone_name} pretrained={config.model.backbone_pretrained}",
+            flush=True,
+        )
     model = PromptConditionedDetector(config.model).to(device)
     if distributed_enabled():
         ddp_kwargs = {"find_unused_parameters": config.train.ddp_find_unused_parameters}
@@ -163,7 +187,8 @@ def main() -> None:
                 f"train_dataset=yolo_txt eligible_classes={len(train_dataset.eligible_classes)} "
                 f"train_images={len(train_dataset.image_ids)} val_images={len(eval_dataset.image_ids)} "
                 f"world_size={get_world_size()} visible_gpu_ids={visible_gpu_ids} amp_enabled={amp_enabled} "
-                f"resume={str(resume_path) if resume_path is not None else 'none'}"
+                f"resume={str(resume_path) if resume_path is not None else 'none'}",
+                flush=True,
             )
         for epoch in range(start_epoch, config.train.epochs):
             train_dataset.set_epoch(epoch)
@@ -180,6 +205,8 @@ def main() -> None:
                 steps_per_epoch=config.train.steps_per_epoch,
                 amp_enabled=amp_enabled,
                 amp_dtype=config.train.amp_dtype,
+                epoch=epoch,
+                log_interval=config.train.log_interval,
             )
             train_metrics = reduce_metrics_dict(train_metrics, device)
             barrier(device)
@@ -194,6 +221,11 @@ def main() -> None:
                     steps=config.train.eval_steps,
                     amp_enabled=amp_enabled,
                     amp_dtype=config.train.amp_dtype,
+                    score_threshold=config.train.eval_score_threshold,
+                    nms_iou_threshold=config.train.eval_nms_iou_threshold,
+                    topk_per_class=config.train.eval_topk_per_class,
+                    epoch=epoch,
+                    log_interval=config.train.log_interval,
                 )
                 score = _compute_best_score(eval_metrics)
                 improved = score >= best_score
@@ -230,7 +262,10 @@ def main() -> None:
                     "eval": eval_metrics,
                 }
                 append_history(output_dir, record)
-                print(f"epoch={epoch} train={train_metrics} eval={eval_metrics} score={score:.6f} best={best_score:.6f}")
+                print(
+                    f"epoch={epoch} train={train_metrics} eval={eval_metrics} score={score:.6f} best={best_score:.6f}",
+                    flush=True,
+                )
             barrier(device)
     finally:
         cleanup_distributed()

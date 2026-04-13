@@ -111,6 +111,69 @@ def greedy_match(
     )
 
 
+def dense_center_assign(
+    proposal_centers: torch.Tensor,
+    gt_boxes_xyxy: torch.Tensor,
+    topk: int = 9,
+    center_radius: float = 0.5,
+) -> torch.Tensor:
+    if proposal_centers.numel() == 0 or gt_boxes_xyxy.numel() == 0:
+        return torch.full((proposal_centers.size(0),), -1, dtype=torch.long, device=proposal_centers.device)
+
+    gt_centers = torch.stack(
+        (
+            (gt_boxes_xyxy[:, 0] + gt_boxes_xyxy[:, 2]) * 0.5,
+            (gt_boxes_xyxy[:, 1] + gt_boxes_xyxy[:, 3]) * 0.5,
+        ),
+        dim=-1,
+    )
+    gt_sizes = (gt_boxes_xyxy[:, 2:] - gt_boxes_xyxy[:, :2]).clamp_min(1e-4)
+
+    proposal_x = proposal_centers[:, 0:1]
+    proposal_y = proposal_centers[:, 1:2]
+    inside_box = (
+        (proposal_x >= gt_boxes_xyxy[:, 0])
+        & (proposal_y >= gt_boxes_xyxy[:, 1])
+        & (proposal_x <= gt_boxes_xyxy[:, 2])
+        & (proposal_y <= gt_boxes_xyxy[:, 3])
+    )
+
+    center_half = 0.5 * gt_sizes * center_radius
+    center_box_min = gt_centers - center_half
+    center_box_max = gt_centers + center_half
+    inside_center = (
+        (proposal_x >= center_box_min[:, 0])
+        & (proposal_y >= center_box_min[:, 1])
+        & (proposal_x <= center_box_max[:, 0])
+        & (proposal_y <= center_box_max[:, 1])
+    )
+    candidate_mask = inside_box & inside_center
+
+    normalized_distance = ((proposal_centers[:, None, :] - gt_centers[None, :, :]) / gt_sizes[None, :, :]).pow(2).sum(dim=-1)
+    selected_mask = torch.zeros_like(candidate_mask)
+    max_candidates = min(topk, proposal_centers.size(0))
+    for gt_idx in range(gt_boxes_xyxy.size(0)):
+        gt_candidates = candidate_mask[:, gt_idx]
+        if not gt_candidates.any():
+            gt_candidates = inside_box[:, gt_idx]
+        candidate_indices = torch.nonzero(gt_candidates, as_tuple=False).squeeze(-1)
+        if candidate_indices.numel() == 0:
+            nearest_idx = normalized_distance[:, gt_idx].argmin()
+            selected_mask[nearest_idx, gt_idx] = True
+            continue
+        candidate_distances = normalized_distance[candidate_indices, gt_idx]
+        select_k = min(max_candidates, candidate_indices.numel())
+        top_indices = candidate_distances.topk(select_k, largest=False).indices
+        selected_mask[candidate_indices[top_indices], gt_idx] = True
+
+    assigned_gt = torch.full((proposal_centers.size(0),), -1, dtype=torch.long, device=proposal_centers.device)
+    if selected_mask.any():
+        selection_cost = normalized_distance.masked_fill(~selected_mask, float("inf"))
+        best_cost, best_gt = selection_cost.min(dim=1)
+        assigned_gt[torch.isfinite(best_cost)] = best_gt[torch.isfinite(best_cost)]
+    return assigned_gt
+
+
 def sigmoid_focal_binary_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,

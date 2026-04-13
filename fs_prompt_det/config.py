@@ -23,6 +23,9 @@ class ModelConfig:
     image_size: int = 224
     patch_size: int = 16
     hidden_dim: int = 256
+    backbone_name: str = "patch_transformer"
+    backbone_pretrained: bool = False
+    backbone_trainable_stages: int = 4
     backbone_depth: int = 4
     backbone_heads: int = 8
     num_feature_levels: int = 3
@@ -47,6 +50,9 @@ class TrainConfig:
     amp_enabled: bool = True
     amp_dtype: str = "float16"
     ddp_find_unused_parameters: bool = True
+    eval_score_threshold: float = 0.01
+    eval_nms_iou_threshold: float = 0.5
+    eval_topk_per_class: int = 300
     output_dir: str = "./outputs/default"
     resume: str = ""
     auto_resume: bool = True

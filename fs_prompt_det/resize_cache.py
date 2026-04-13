@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 from PIL import Image
+from tqdm.auto import tqdm
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -100,25 +101,44 @@ def prewarm_resize_cache(
     cache_root: str | Path,
     image_size: int,
     num_workers: int = 4,
+    show_progress: bool = False,
 ) -> dict[str, int]:
     stats = {"total": len(image_paths), "hits": 0, "misses": 0, "errors": 0}
     if not image_paths:
         return stats
     max_workers = max(1, num_workers)
     if max_workers == 1:
-        for image_path in image_paths:
+        iterator = image_paths
+        progress = None
+        if show_progress:
+            progress = tqdm(image_paths, total=len(image_paths), desc="Resize Cache", dynamic_ncols=True, leave=False)
+            iterator = progress
+        for image_path in iterator:
             try:
                 outcome = _cache_single_image(image_path, cache_root, image_size)
                 stats["hits" if outcome == "hit" else "misses"] += 1
             except Exception:
                 stats["errors"] += 1
+            if progress is not None:
+                progress.set_postfix(hits=stats["hits"], misses=stats["misses"], errors=stats["errors"])
+        if progress is not None:
+            progress.close()
         return stats
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = [executor.submit(_cache_single_image, image_path, cache_root, image_size) for image_path in image_paths]
-        for future in as_completed(futures):
+        iterator = as_completed(futures)
+        progress = None
+        if show_progress:
+            progress = tqdm(iterator, total=len(futures), desc="Resize Cache", dynamic_ncols=True, leave=False)
+            iterator = progress
+        for future in iterator:
             try:
                 outcome = future.result()
                 stats["hits" if outcome == "hit" else "misses"] += 1
             except Exception:
                 stats["errors"] += 1
+            if progress is not None:
+                progress.set_postfix(hits=stats["hits"], misses=stats["misses"], errors=stats["errors"])
+        if progress is not None:
+            progress.close()
     return stats

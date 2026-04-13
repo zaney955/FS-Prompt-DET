@@ -5,7 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fs_prompt_det.structures import EpisodePrediction, EpisodeSample
-from fs_prompt_det.utils import giou_loss, greedy_match, sigmoid_focal_binary_loss
+from fs_prompt_det.utils import dense_center_assign, giou_loss, sigmoid_focal_binary_loss
 
 
 class PromptDetectionLoss(nn.Module):
@@ -13,20 +13,26 @@ class PromptDetectionLoss(nn.Module):
         self,
         objectness_weight: float = 1.0,
         classification_weight: float = 1.0,
+        no_match_weight: float = 1.0,
         box_l1_weight: float = 5.0,
         box_giou_weight: float = 2.0,
         background_class_weight: float = 1.0,
-        non_prompt_class_weight: float = 0.25,
+        non_prompt_class_weight: float = 1.0,
         supervise_non_prompt_as_negative: bool = True,
+        dense_topk: int = 9,
+        center_sampling_radius: float = 0.5,
     ) -> None:
         super().__init__()
         self.objectness_weight = objectness_weight
         self.classification_weight = classification_weight
+        self.no_match_weight = no_match_weight
         self.box_l1_weight = box_l1_weight
         self.box_giou_weight = box_giou_weight
         self.background_class_weight = background_class_weight
         self.non_prompt_class_weight = non_prompt_class_weight
         self.supervise_non_prompt_as_negative = supervise_non_prompt_as_negative
+        self.dense_topk = dense_topk
+        self.center_sampling_radius = center_sampling_radius
 
     def forward(
         self,
@@ -35,12 +41,21 @@ class PromptDetectionLoss(nn.Module):
     ) -> dict[str, torch.Tensor]:
         total_objectness = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
         total_classification = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
+        total_no_match = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
         total_box_l1 = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
         total_box_giou = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
 
         for prediction, episode in zip(predictions, episodes):
             num_queries, num_classes = prediction.class_logits.shape
-            matched_pred_idx, matched_gt_idx = greedy_match(prediction.pred_boxes_xyxy, episode.query_all_boxes)
+            assigned_gt = dense_center_assign(
+                prediction.proposal_centers,
+                episode.query_all_boxes,
+                topk=self.dense_topk,
+                center_radius=self.center_sampling_radius,
+            )
+            positive_mask = assigned_gt >= 0
+            matched_pred_idx = torch.nonzero(positive_mask, as_tuple=False).squeeze(-1)
+            matched_gt_idx = assigned_gt[matched_pred_idx] if matched_pred_idx.numel() > 0 else assigned_gt.new_empty(0)
 
             objectness_targets = torch.zeros(num_queries, device=prediction.objectness_logits.device)
             if matched_pred_idx.numel() > 0:
@@ -54,6 +69,7 @@ class PromptDetectionLoss(nn.Module):
 
             class_targets = torch.zeros_like(prediction.class_logits)
             class_weights = torch.full_like(prediction.class_logits, self.background_class_weight)
+            no_match_targets = torch.ones(num_queries, device=prediction.no_match_logit.device)
             dataset_to_episode = {
                 int(dataset_class_id.item()): int(episode_class_id)
                 for episode_class_id, dataset_class_id in enumerate(episode.episode_dataset_class_ids)
@@ -65,6 +81,7 @@ class PromptDetectionLoss(nn.Module):
                         episode_class_id = dataset_to_episode[gt_dataset_id]
                         class_targets[pred_idx, episode_class_id] = 1.0
                         class_weights[pred_idx, :] = 1.0
+                        no_match_targets[pred_idx] = 0.0
                     elif self.supervise_non_prompt_as_negative:
                         class_weights[pred_idx, :] = self.non_prompt_class_weight
                     else:
@@ -73,6 +90,10 @@ class PromptDetectionLoss(nn.Module):
                 prediction.class_logits,
                 class_targets,
                 weights=class_weights,
+            )
+            total_no_match = total_no_match + sigmoid_focal_binary_loss(
+                prediction.no_match_logit,
+                no_match_targets,
             )
 
             if matched_pred_idx.numel() > 0:
@@ -85,6 +106,7 @@ class PromptDetectionLoss(nn.Module):
         total_loss = (
             self.objectness_weight * total_objectness
             + self.classification_weight * total_classification
+            + self.no_match_weight * total_no_match
             + self.box_l1_weight * total_box_l1
             + self.box_giou_weight * total_box_giou
         ) / batch_size
@@ -92,7 +114,7 @@ class PromptDetectionLoss(nn.Module):
             "loss": total_loss,
             "loss_objectness": total_objectness / batch_size,
             "loss_classification": total_classification / batch_size,
+            "loss_no_match": total_no_match / batch_size,
             "loss_box_l1": total_box_l1 / batch_size,
             "loss_box_giou": total_box_giou / batch_size,
         }
-

@@ -14,6 +14,11 @@ class PromptConditionedMatcher(nn.Module):
         self.proposal_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
         self.global_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
         self.local_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
+        self.no_match_head = nn.Sequential(
+            nn.Linear(config.hidden_dim, config.hidden_dim),
+            nn.GELU(),
+            nn.Linear(config.hidden_dim, 1),
+        )
         self.logit_scale = nn.Parameter(torch.tensor(1.0))
         self.global_weight = nn.Parameter(torch.tensor(1.0))
         self.local_weight = nn.Parameter(torch.tensor(1.0))
@@ -23,7 +28,7 @@ class PromptConditionedMatcher(nn.Module):
         proposal_embeddings: torch.Tensor,
         objectness_logits: torch.Tensor,
         prompt_memory: PromptMemory,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         proposal_features = F.normalize(self.proposal_proj(proposal_embeddings), dim=-1)
         class_globals = F.normalize(self.global_proj(prompt_memory.global_vectors), dim=-1)
         global_logits = proposal_features @ class_globals.t()
@@ -36,6 +41,7 @@ class PromptConditionedMatcher(nn.Module):
         local_logits = local_logits.masked_fill(invalid_mask, -1e4).amax(dim=-1)
 
         class_logits = self.global_weight * global_logits + self.local_weight * local_logits
-        scores = objectness_logits.sigmoid().unsqueeze(-1) * class_logits.sigmoid()
-        return class_logits, global_logits, local_logits, scores
-
+        no_match_logit = self.no_match_head(proposal_embeddings).squeeze(-1)
+        no_match_prob = no_match_logit.sigmoid().unsqueeze(-1)
+        scores = objectness_logits.sigmoid().unsqueeze(-1) * class_logits.sigmoid() * (1.0 - no_match_prob)
+        return class_logits, no_match_logit, global_logits, local_logits, scores

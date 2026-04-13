@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import torch
-from torchvision.ops import box_iou
+from torchvision.ops import box_iou, nms
 
 from fs_prompt_det.structures import EpisodePrediction, EpisodeSample
 
@@ -20,9 +20,17 @@ def _compute_ap(recalls: torch.Tensor, precisions: torch.Tensor) -> float:
 
 
 class EpisodeEvaluator:
-    def __init__(self, iou_thresholds: tuple[float, ...] | None = None, score_threshold: float = 0.3) -> None:
+    def __init__(
+        self,
+        iou_thresholds: tuple[float, ...] | None = None,
+        score_threshold: float = 0.3,
+        nms_iou_threshold: float = 0.5,
+        topk_per_class: int = 300,
+    ) -> None:
         self.iou_thresholds = iou_thresholds or tuple(round(0.5 + 0.05 * idx, 2) for idx in range(10))
         self.score_threshold = score_threshold
+        self.nms_iou_threshold = nms_iou_threshold
+        self.topk_per_class = topk_per_class
         self.tp = 0
         self.fp = 0
         self.fn = 0
@@ -34,6 +42,22 @@ class EpisodeEvaluator:
         self.best_iou_top20_sum = 0.0
         self.positive_class_count = 0
 
+    def _postprocess_class_predictions(
+        self,
+        pred_boxes: torch.Tensor,
+        pred_scores: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if pred_scores.numel() == 0:
+            return pred_boxes, pred_scores
+        pre_topk = min(max(self.topk_per_class * 4, self.topk_per_class), pred_scores.numel())
+        topk_idx = torch.argsort(pred_scores, descending=True)[:pre_topk]
+        pred_boxes = pred_boxes[topk_idx]
+        pred_scores = pred_scores[topk_idx]
+        keep = nms(pred_boxes, pred_scores, self.nms_iou_threshold)
+        if self.topk_per_class > 0:
+            keep = keep[: self.topk_per_class]
+        return pred_boxes[keep], pred_scores[keep]
+
     def update(self, predictions: list[EpisodePrediction], episodes: list[EpisodeSample]) -> None:
         for prediction, episode in zip(predictions, episodes):
             for class_id in range(episode.num_episode_classes):
@@ -41,13 +65,12 @@ class EpisodeEvaluator:
                 gt_boxes = episode.query_boxes[gt_mask]
                 all_pred_scores = prediction.scores[:, class_id]
                 all_pred_boxes = prediction.pred_boxes_xyxy
+                pred_boxes, pred_scores = self._postprocess_class_predictions(all_pred_boxes, all_pred_scores)
                 if all_pred_scores.numel() > 0:
                     self.max_score_sum += float(all_pred_scores.max().item())
                     self.scored_class_count += 1
-                op_keep = all_pred_scores >= self.score_threshold
-                op_pred_boxes = all_pred_boxes[op_keep]
-                pred_boxes = all_pred_boxes
-                pred_scores = all_pred_scores
+                op_keep = pred_scores >= self.score_threshold
+                op_pred_boxes = pred_boxes[op_keep]
                 if gt_boxes.numel() == 0:
                     self.absent_class_count += 1
                     self.absent_class_fp += int(op_pred_boxes.size(0))
@@ -92,7 +115,7 @@ class EpisodeEvaluator:
                         fp_at_50 = fp_tensor
                 if tp_at_50 is not None and fp_at_50 is not None:
                     if op_keep.any():
-                        op_order = torch.argsort(all_pred_scores[op_keep], descending=True)
+                        op_order = torch.argsort(pred_scores[op_keep], descending=True)
                         op_boxes_sorted = op_pred_boxes[op_order]
                         op_ious = box_iou(op_boxes_sorted, gt_boxes)
                         matched_gts: set[int] = set()
