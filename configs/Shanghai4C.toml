@@ -2,6 +2,9 @@
 train_list = "/media/yzy/TogeeWork/sync/yzy_win_datas/Shanghai4C/GeneralCOMP/txtpath_4090_server/train.txt"
 val_list = "/media/yzy/TogeeWork/sync/yzy_win_datas/Shanghai4C/GeneralCOMP/txtpath_4090_server/val.txt"
 labels_dir = "/media/yzy/TogeeWork/sync/yzy_win_datas/Shanghai4C/GeneralCOMP/labels"
+resize_cache_enabled = true
+resize_cache_dir = "./cache/Shanghai4C"
+resize_cache_num_workers = 8
 # 虚拟 episode 数；0 表示自动按 steps_per_epoch * batch_size 推导
 train_length = 0
 # 虚拟验证 episode 数；0 表示自动按 eval_steps * batch_size 推导
@@ -46,9 +49,9 @@ class_names = [
 ]
 
 [episode]
-image_size = 224
+image_size = 640
 min_prompt_classes = 1
-max_prompt_classes = 3
+max_prompt_classes = 10
 prompt_instances_per_class = 2
 query_negative_prob = 0.25
 min_class_instances = 4
@@ -56,7 +59,7 @@ max_objects_per_image = 6
 seed = 13
 
 [model]
-image_size = 224
+image_size = 640
 patch_size = 16
 hidden_dim = 256
 backbone_depth = 4

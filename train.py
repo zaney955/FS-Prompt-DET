@@ -22,6 +22,7 @@ from fs_prompt_det.distributed import (
 from fs_prompt_det.engine import evaluate, train_one_epoch
 from fs_prompt_det.losses import PromptDetectionLoss
 from fs_prompt_det.model import PromptConditionedDetector
+from fs_prompt_det.resize_cache import collect_unique_image_paths, prewarm_resize_cache
 from fs_prompt_det.utils import seed_everything
 
 
@@ -30,6 +31,7 @@ def build_datasets(config: AppConfig):
         image_list_file=config.dataset.train_list,
         labels_dir=config.dataset.labels_dir,
         config=config.episode,
+        dataset_config=config.dataset,
         length=config.dataset.train_length or max(config.train.steps_per_epoch * config.train.batch_size, 128),
         class_names=config.dataset.class_names,
     )
@@ -37,10 +39,30 @@ def build_datasets(config: AppConfig):
         image_list_file=config.dataset.val_list,
         labels_dir=config.dataset.labels_dir,
         config=config.episode,
+        dataset_config=config.dataset,
         length=config.dataset.val_length or max(config.train.eval_steps * config.train.batch_size, 64),
         class_names=config.dataset.class_names,
     )
     return train_dataset, eval_dataset
+
+
+def maybe_prewarm_resize_cache(config: AppConfig) -> None:
+    if not config.dataset.resize_cache_enabled:
+        return
+    if is_main_process():
+        image_paths = collect_unique_image_paths([config.dataset.train_list, config.dataset.val_list])
+        stats = prewarm_resize_cache(
+            image_paths=image_paths,
+            cache_root=config.dataset.resize_cache_dir,
+            image_size=config.episode.image_size,
+            num_workers=config.dataset.resize_cache_num_workers,
+        )
+        print(
+            f"resize_cache dir={config.dataset.resize_cache_dir} imgsz={config.episode.image_size} "
+            f"total={stats['total']} hits={stats['hits']} misses={stats['misses']} errors={stats['errors']}"
+        )
+    if distributed_enabled():
+        barrier()
 
 
 def parse_args() -> argparse.Namespace:
@@ -54,6 +76,7 @@ def main() -> None:
     config = load_app_config(args.config)
     device, local_rank = setup_distributed(config.train.device)
     seed_everything(config.episode.seed + get_rank())
+    maybe_prewarm_resize_cache(config)
     train_dataset, eval_dataset = build_datasets(config)
     train_sampler = None
     if distributed_enabled():

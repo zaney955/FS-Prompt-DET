@@ -52,6 +52,9 @@ class DatasetConfig:
     train_list: str = ""
     val_list: str = ""
     labels_dir: str = ""
+    resize_cache_enabled: bool = False
+    resize_cache_dir: str = "./cache"
+    resize_cache_num_workers: int = 4
     class_names: list[str] = field(default_factory=list)
     train_length: int = 0
     val_length: int = 0

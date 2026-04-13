@@ -6,8 +6,14 @@ import torch
 from PIL import Image
 from torchvision.transforms import functional as TF
 
-from fs_prompt_det.config import EpisodeSamplingConfig
+from fs_prompt_det.config import DatasetConfig, EpisodeSamplingConfig
 from fs_prompt_det.data.episode_dataset import BaseEpisodeDataset
+from fs_prompt_det.resize_cache import (
+    get_cache_paths,
+    letterbox_image,
+    load_cache_meta,
+    transform_boxes_for_letterbox,
+)
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -18,12 +24,16 @@ class YoloTxtEpisodeDataset(BaseEpisodeDataset):
         image_list_file: str | Path,
         labels_dir: str | Path,
         config: EpisodeSamplingConfig,
+        dataset_config: DatasetConfig,
         length: int = 1000,
         class_names: list[str] | None = None,
     ) -> None:
         super().__init__(config=config, length=length)
         self.image_list_file = Path(image_list_file)
         self.labels_dir = Path(labels_dir)
+        self.dataset_config = dataset_config
+        self.resize_cache_enabled = dataset_config.resize_cache_enabled
+        self.resize_cache_dir = dataset_config.resize_cache_dir
         self.class_names = class_names or []
         self.records: dict[int, dict[str, object]] = {}
         self._load_index()
@@ -34,8 +44,17 @@ class YoloTxtEpisodeDataset(BaseEpisodeDataset):
         for image_id, image_path in enumerate(image_paths):
             label_path = self.labels_dir / f"{image_path.stem}.txt"
             boxes, labels = self._load_yolo_labels(label_path)
+            cached_image_path = None
+            cache_meta = None
+            if self.resize_cache_enabled:
+                image_cache_path, _ = get_cache_paths(self.resize_cache_dir, self.config.image_size, image_path)
+                cache_meta = load_cache_meta(self.resize_cache_dir, self.config.image_size, image_path)
+                if image_cache_path.exists() and cache_meta is not None:
+                    cached_image_path = image_cache_path
             self.records[image_id] = {
                 "image_path": image_path,
+                "cached_image_path": cached_image_path,
+                "cache_meta": cache_meta,
                 "boxes": boxes,
                 "labels": labels,
             }
@@ -68,7 +87,17 @@ class YoloTxtEpisodeDataset(BaseEpisodeDataset):
 
     def _load_image_and_annotations(self, image_id: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         record = self.records[image_id]
+        boxes = record["boxes"]
+        cache_meta = record["cache_meta"]
+        cached_image_path = record["cached_image_path"]
+        if cached_image_path is not None and cache_meta is not None:
+            image = Image.open(cached_image_path).convert("RGB")
+            tensor = TF.to_tensor(image)
+            transformed_boxes = transform_boxes_for_letterbox(boxes, cache_meta)
+            return tensor, transformed_boxes, record["labels"]
+
         image = Image.open(record["image_path"]).convert("RGB")
-        image = TF.resize(image, [self.config.image_size, self.config.image_size])
+        image, meta = letterbox_image(image, image_size=self.config.image_size)
         tensor = TF.to_tensor(image)
-        return tensor, record["boxes"], record["labels"]
+        transformed_boxes = transform_boxes_for_letterbox(boxes, meta)
+        return tensor, transformed_boxes, record["labels"]
