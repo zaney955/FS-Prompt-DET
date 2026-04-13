@@ -3,10 +3,22 @@ from __future__ import annotations
 import argparse
 
 import torch
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 
 from fs_prompt_det.config import AppConfig, load_app_config
-from fs_prompt_det.data import SyntheticEpisodeDataset, YoloTxtEpisodeDataset, collate_episodes
+from fs_prompt_det.data import YoloTxtEpisodeDataset, collate_episodes
+from fs_prompt_det.distributed import (
+    barrier,
+    cleanup_distributed,
+    distributed_enabled,
+    get_rank,
+    get_world_size,
+    is_main_process,
+    reduce_metrics_dict,
+    setup_distributed,
+)
 from fs_prompt_det.engine import evaluate, train_one_epoch
 from fs_prompt_det.losses import PromptDetectionLoss
 from fs_prompt_det.model import PromptConditionedDetector
@@ -14,22 +26,6 @@ from fs_prompt_det.utils import seed_everything
 
 
 def build_datasets(config: AppConfig):
-    if config.dataset.type == "synthetic":
-        train_dataset = SyntheticEpisodeDataset(
-            config=config.episode,
-            num_images=256,
-            num_classes=max(len(config.dataset.class_names), 8),
-            length=config.dataset.train_length or max(config.train.steps_per_epoch * config.train.batch_size, 64),
-        )
-        eval_dataset = SyntheticEpisodeDataset(
-            config=config.episode,
-            num_images=128,
-            num_classes=max(len(config.dataset.class_names), 8),
-            length=config.dataset.val_length or max(config.train.eval_steps * config.train.batch_size, 32),
-        )
-        return train_dataset, eval_dataset
-    if config.dataset.type != "yolo_txt":
-        raise ValueError(f"Unsupported dataset.type: {config.dataset.type}")
     train_dataset = YoloTxtEpisodeDataset(
         image_list_file=config.dataset.train_list,
         labels_dir=config.dataset.labels_dir,
@@ -56,28 +52,42 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     config = load_app_config(args.config)
-    seed_everything(config.episode.seed)
-
-    device = torch.device(
-        config.train.device if torch.cuda.is_available() or config.train.device == "cpu" else "cpu"
-    )
+    device, local_rank = setup_distributed(config.train.device)
+    seed_everything(config.episode.seed + get_rank())
     train_dataset, eval_dataset = build_datasets(config)
+    train_sampler = None
+    if distributed_enabled():
+        train_sampler = DistributedSampler(
+            train_dataset,
+            num_replicas=get_world_size(),
+            rank=get_rank(),
+            shuffle=True,
+            drop_last=False,
+        )
     train_loader = DataLoader(
         train_dataset,
         batch_size=config.train.batch_size,
-        shuffle=False,
+        shuffle=train_sampler is None,
+        sampler=train_sampler,
         collate_fn=collate_episodes,
         num_workers=config.train.num_workers,
+        pin_memory=device.type == "cuda",
     )
-    eval_loader = DataLoader(
-        eval_dataset,
-        batch_size=config.train.batch_size,
-        shuffle=False,
-        collate_fn=collate_episodes,
-        num_workers=config.train.num_workers,
-    )
+    eval_loader = None
+    if is_main_process():
+        eval_loader = DataLoader(
+            eval_dataset,
+            batch_size=config.train.batch_size,
+            shuffle=False,
+            collate_fn=collate_episodes,
+            num_workers=config.train.num_workers,
+            pin_memory=device.type == "cuda",
+        )
 
     model = PromptConditionedDetector(config.model).to(device)
+    if distributed_enabled():
+        ddp_kwargs = {"device_ids": [local_rank], "output_device": local_rank} if device.type == "cuda" else {}
+        model = DistributedDataParallel(model, **ddp_kwargs)
     criterion = PromptDetectionLoss()
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -85,28 +95,42 @@ def main() -> None:
         weight_decay=config.train.weight_decay,
     )
 
-    print(
-        f"train_dataset={config.dataset.type} eligible_classes={len(train_dataset.eligible_classes)} "
-        f"train_images={len(train_dataset.image_ids)} val_images={len(eval_dataset.image_ids)}"
-    )
-    for epoch in range(config.train.epochs):
-        train_metrics = train_one_epoch(
-            model,
-            train_loader,
-            criterion,
-            optimizer,
-            device=device,
-            grad_clip_norm=config.train.grad_clip_norm,
-            steps_per_epoch=config.train.steps_per_epoch,
-        )
-        eval_metrics = evaluate(
-            model,
-            eval_loader,
-            criterion,
-            device=device,
-            steps=config.train.eval_steps,
-        )
-        print(f"epoch={epoch} train={train_metrics} eval={eval_metrics}")
+    try:
+        if is_main_process():
+            print(
+                f"train_dataset=yolo_txt eligible_classes={len(train_dataset.eligible_classes)} "
+                f"train_images={len(train_dataset.image_ids)} val_images={len(eval_dataset.image_ids)} "
+                f"world_size={get_world_size()}"
+            )
+        for epoch in range(config.train.epochs):
+            train_dataset.set_epoch(epoch)
+            if train_sampler is not None:
+                train_sampler.set_epoch(epoch)
+            train_metrics = train_one_epoch(
+                model,
+                train_loader,
+                criterion,
+                optimizer,
+                device=device,
+                grad_clip_norm=config.train.grad_clip_norm,
+                steps_per_epoch=config.train.steps_per_epoch,
+            )
+            train_metrics = reduce_metrics_dict(train_metrics, device)
+            barrier()
+            if is_main_process() and eval_loader is not None:
+                eval_model = model.module if isinstance(model, DistributedDataParallel) else model
+                eval_dataset.set_epoch(epoch)
+                eval_metrics = evaluate(
+                    eval_model,
+                    eval_loader,
+                    criterion,
+                    device=device,
+                    steps=config.train.eval_steps,
+                )
+                print(f"epoch={epoch} train={train_metrics} eval={eval_metrics}")
+            barrier()
+    finally:
+        cleanup_distributed()
 
 
 if __name__ == "__main__":

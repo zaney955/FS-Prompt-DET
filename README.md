@@ -26,9 +26,14 @@ Train with a single config file:
 conda run -n yolov11 python train.py --config configs/shanghai4c.toml
 ```
 
-The repo also supports a synthetic dataset by switching `dataset.type = "synthetic"` in the TOML file.
+Multi-GPU training with `torchrun`:
+
+```bash
+conda run -n yolov11 torchrun --nproc_per_node=2 train.py --config configs/shanghai4c.toml
+```
 
 ## Notes
 
 - The detector is intentionally class-agnostic; prompt classes are injected only through the prompt encoder and matching head.
 - The first version focuses on a runnable research baseline, not a reproduction of Meta-DETR or DE-ViT.
+- In multi-GPU mode, `batch_size` is per process / per GPU.

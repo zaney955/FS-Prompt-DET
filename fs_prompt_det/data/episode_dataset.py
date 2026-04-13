@@ -15,6 +15,7 @@ class BaseEpisodeDataset(Dataset[EpisodeSample], abc.ABC):
     def __init__(self, config: EpisodeSamplingConfig, length: int = 1000) -> None:
         self.config = config
         self.length = length
+        self.epoch = 0
         self.class_to_image_ids: dict[int, set[int]] = defaultdict(set)
         self.class_to_ann_refs: dict[int, list[tuple[int, int]]] = defaultdict(list)
         self.image_ids: list[int] = []
@@ -23,7 +24,11 @@ class BaseEpisodeDataset(Dataset[EpisodeSample], abc.ABC):
         return self.length
 
     def _rng(self, index: int) -> random.Random:
-        return random.Random(self.config.seed + index)
+        epoch_offset = self.epoch * 1_000_003
+        return random.Random(self.config.seed + epoch_offset + index)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
 
     @property
     def eligible_classes(self) -> list[int]:
@@ -131,4 +136,3 @@ class BaseEpisodeDataset(Dataset[EpisodeSample], abc.ABC):
 
 def collate_episodes(batch: list[EpisodeSample]) -> list[EpisodeSample]:
     return batch
-

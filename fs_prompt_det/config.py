@@ -49,7 +49,6 @@ class TrainConfig:
 
 @dataclass(slots=True)
 class DatasetConfig:
-    type: str = "yolo_txt"
     train_list: str = ""
     val_list: str = ""
     labels_dir: str = ""

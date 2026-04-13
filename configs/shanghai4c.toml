@@ -1,9 +1,10 @@
 [dataset]
-type = "yolo_txt"
 train_list = "/media/yzy/TogeeWork/sync/yzy_win_datas/Shanghai4C/GeneralCOMP/txtpath_4090_server/train.txt"
 val_list = "/media/yzy/TogeeWork/sync/yzy_win_datas/Shanghai4C/GeneralCOMP/txtpath_4090_server/val.txt"
 labels_dir = "/media/yzy/TogeeWork/sync/yzy_win_datas/Shanghai4C/GeneralCOMP/labels"
+# 虚拟 episode 数；0 表示自动按 steps_per_epoch * batch_size 推导
 train_length = 0
+# 虚拟验证 episode 数；0 表示自动按 eval_steps * batch_size 推导
 val_length = 0
 class_names = [
   "C_BP",
@@ -78,4 +79,3 @@ grad_clip_norm = 1.0
 device = "cuda"
 log_interval = 10
 num_workers = 0
-
