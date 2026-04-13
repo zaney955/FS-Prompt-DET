@@ -21,19 +21,28 @@ class EpisodeSamplingConfig:
 @dataclass(slots=True)
 class ModelConfig:
     image_size: int = 224
-    patch_size: int = 16
     hidden_dim: int = 256
-    backbone_name: str = "patch_transformer"
-    backbone_pretrained: bool = False
-    backbone_trainable_stages: int = 4
-    backbone_depth: int = 4
-    backbone_heads: int = 8
+    backbone_name: str = "resnet50"
+    backbone_pretrained: bool = True
+    backbone_trainable_stages: int = 2
     num_feature_levels: int = 3
-    num_queries: int = 100
-    decoder_layers: int = 4
     roi_size: int = 7
     max_prompt_tokens: int = 64
     dropout: float = 0.1
+    rpn_anchor_sizes: list[int] = field(default_factory=lambda: [32, 64, 128])
+    rpn_anchor_aspect_ratios: list[float] = field(default_factory=lambda: [0.5, 1.0, 2.0])
+    rpn_pre_nms_top_n_train: int = 1000
+    rpn_pre_nms_top_n_test: int = 1000
+    rpn_post_nms_top_n_train: int = 300
+    rpn_post_nms_top_n_test: int = 300
+    rpn_nms_thresh: float = 0.7
+    rpn_fg_iou_thresh: float = 0.7
+    rpn_bg_iou_thresh: float = 0.3
+    rpn_batch_size_per_image: int = 256
+    rpn_positive_fraction: float = 0.5
+    roi_batch_size_per_image: int = 256
+    roi_positive_fraction: float = 0.25
+    matcher_num_heads: int = 8
 
 
 @dataclass(slots=True)
@@ -62,17 +71,15 @@ class TrainConfig:
 
 @dataclass(slots=True)
 class LossConfig:
-    objectness_weight: float = 1.0
+    rpn_objectness_weight: float = 1.0
+    rpn_box_weight: float = 1.0
     classification_weight: float = 2.0
-    score_weight: float = 0.1
-    no_match_weight: float = 2.0
     box_l1_weight: float = 3.0
     box_giou_weight: float = 1.5
-    background_class_weight: float = 1.0
-    non_prompt_class_weight: float = 1.0
-    supervise_non_prompt_as_negative: bool = True
-    dense_topk: int = 9
-    center_sampling_radius: float = 0.5
+    roi_fg_iou_thresh: float = 0.5
+    roi_bg_iou_thresh: float = 0.4
+    roi_batch_size_per_image: int = 256
+    roi_positive_fraction: float = 0.25
 
 
 @dataclass(slots=True)

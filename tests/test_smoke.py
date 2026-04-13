@@ -22,15 +22,18 @@ def test_smoke_forward_and_loss():
 
     model_config = ModelConfig(
         image_size=128,
-        patch_size=16,
+        backbone_name="resnet18",
+        backbone_pretrained=False,
         hidden_dim=64,
-        backbone_depth=2,
-        backbone_heads=4,
+        backbone_trainable_stages=4,
         num_feature_levels=3,
-        num_queries=24,
-        decoder_layers=2,
         roi_size=5,
         max_prompt_tokens=32,
+        matcher_num_heads=4,
+        rpn_pre_nms_top_n_train=128,
+        rpn_pre_nms_top_n_test=128,
+        rpn_post_nms_top_n_train=64,
+        rpn_post_nms_top_n_test=64,
     )
     model = PromptConditionedDetector(model_config)
     criterion = PromptDetectionLoss()

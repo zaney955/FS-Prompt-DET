@@ -60,19 +60,28 @@ seed = 13
 
 [model]
 image_size = 640
-backbone_name = "resnet18"
+backbone_name = "resnet50"
 backbone_pretrained = true
-backbone_trainable_stages = 3
-patch_size = 16
+backbone_trainable_stages = 2
 hidden_dim = 256
-backbone_depth = 4
-backbone_heads = 8
 num_feature_levels = 3
-num_queries = 100
-decoder_layers = 4
 roi_size = 7
 max_prompt_tokens = 64
 dropout = 0.1
+rpn_anchor_sizes = [32, 64, 128]
+rpn_anchor_aspect_ratios = [0.5, 1.0, 2.0]
+rpn_pre_nms_top_n_train = 1000
+rpn_pre_nms_top_n_test = 1000
+rpn_post_nms_top_n_train = 300
+rpn_post_nms_top_n_test = 300
+rpn_nms_thresh = 0.7
+rpn_fg_iou_thresh = 0.7
+rpn_bg_iou_thresh = 0.3
+rpn_batch_size_per_image = 256
+rpn_positive_fraction = 0.5
+roi_batch_size_per_image = 256
+roi_positive_fraction = 0.25
+matcher_num_heads = 8
 
 [train]
 epochs = 100
@@ -90,21 +99,19 @@ ddp_find_unused_parameters = true
 eval_score_threshold = 0.05
 eval_nms_iou_threshold = 0.5
 eval_topk_per_class = 100
-output_dir = "./outputs/Shanghai4C/exp10"
+output_dir = "./outputs/Shanghai4C/exp11"
 resume = ""
 auto_resume = false
 log_interval = 2
 num_workers = 4
 
 [loss]
-objectness_weight = 1.0
+rpn_objectness_weight = 1.0
+rpn_box_weight = 1.0
 classification_weight = 2.0
-score_weight = 0.1
-no_match_weight = 2.0
 box_l1_weight = 3.0
 box_giou_weight = 1.5
-background_class_weight = 1.0
-non_prompt_class_weight = 1.0
-supervise_non_prompt_as_negative = true
-dense_topk = 9
-center_sampling_radius = 0.5
+roi_fg_iou_thresh = 0.5
+roi_bg_iou_thresh = 0.4
+roi_batch_size_per_image = 256
+roi_positive_fraction = 0.25

@@ -3,136 +3,151 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torchvision.ops import box_iou
 
 from fs_prompt_det.structures import EpisodePrediction, EpisodeSample
-from fs_prompt_det.utils import dense_center_assign, giou_loss, sigmoid_focal_binary_loss
+from fs_prompt_det.utils import giou_loss
+
+
+def _sample_indices(
+    labels: torch.Tensor,
+    batch_size_per_image: int,
+    positive_fraction: float,
+) -> torch.Tensor:
+    positive = torch.nonzero(labels > 0, as_tuple=False).squeeze(-1)
+    negative = torch.nonzero(labels == 0, as_tuple=False).squeeze(-1)
+    num_pos = min(int(batch_size_per_image * positive_fraction), int(positive.numel()))
+    num_neg = min(batch_size_per_image - num_pos, int(negative.numel()))
+    if positive.numel() > 0 and num_pos > 0:
+        perm = torch.randperm(positive.numel(), device=labels.device)[:num_pos]
+        positive = positive[perm]
+    else:
+        positive = positive[:0]
+    if negative.numel() > 0 and num_neg > 0:
+        perm = torch.randperm(negative.numel(), device=labels.device)[:num_neg]
+        negative = negative[perm]
+    else:
+        negative = negative[:0]
+    return torch.cat((positive, negative), dim=0)
+
+
+def _assign_roi_targets(
+    proposal_boxes: torch.Tensor,
+    gt_boxes: torch.Tensor,
+    gt_episode_class_ids: torch.Tensor,
+    fg_iou_thresh: float,
+    bg_iou_thresh: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    num_proposals = proposal_boxes.size(0)
+    labels = torch.zeros(num_proposals, dtype=torch.long, device=proposal_boxes.device)
+    matched_gt = torch.full((num_proposals,), -1, dtype=torch.long, device=proposal_boxes.device)
+    if gt_boxes.numel() == 0 or num_proposals == 0:
+        return labels, matched_gt
+
+    ious = box_iou(proposal_boxes, gt_boxes)
+    max_iou, gt_idx = ious.max(dim=1)
+    positive_mask = max_iou >= fg_iou_thresh
+    ignore_mask = (max_iou >= bg_iou_thresh) & ~positive_mask
+    labels[ignore_mask] = -1
+    if positive_mask.any():
+        matched_gt[positive_mask] = gt_idx[positive_mask]
+        labels[positive_mask] = gt_episode_class_ids[gt_idx[positive_mask]] + 1
+    return labels, matched_gt
 
 
 class PromptDetectionLoss(nn.Module):
     def __init__(
         self,
-        objectness_weight: float = 1.0,
+        rpn_objectness_weight: float = 1.0,
+        rpn_box_weight: float = 1.0,
         classification_weight: float = 2.0,
-        score_weight: float = 0.1,
-        no_match_weight: float = 2.0,
         box_l1_weight: float = 3.0,
         box_giou_weight: float = 1.5,
-        background_class_weight: float = 1.0,
-        non_prompt_class_weight: float = 1.0,
-        supervise_non_prompt_as_negative: bool = True,
-        dense_topk: int = 9,
-        center_sampling_radius: float = 0.5,
+        roi_fg_iou_thresh: float = 0.5,
+        roi_bg_iou_thresh: float = 0.4,
+        roi_batch_size_per_image: int = 256,
+        roi_positive_fraction: float = 0.25,
     ) -> None:
         super().__init__()
-        self.objectness_weight = objectness_weight
+        self.rpn_objectness_weight = rpn_objectness_weight
+        self.rpn_box_weight = rpn_box_weight
         self.classification_weight = classification_weight
-        self.score_weight = score_weight
-        self.no_match_weight = no_match_weight
         self.box_l1_weight = box_l1_weight
         self.box_giou_weight = box_giou_weight
-        self.background_class_weight = background_class_weight
-        self.non_prompt_class_weight = non_prompt_class_weight
-        self.supervise_non_prompt_as_negative = supervise_non_prompt_as_negative
-        self.dense_topk = dense_topk
-        self.center_sampling_radius = center_sampling_radius
+        self.roi_fg_iou_thresh = roi_fg_iou_thresh
+        self.roi_bg_iou_thresh = roi_bg_iou_thresh
+        self.roi_batch_size_per_image = roi_batch_size_per_image
+        self.roi_positive_fraction = roi_positive_fraction
 
     def forward(
         self,
         predictions: list[EpisodePrediction],
         episodes: list[EpisodeSample],
     ) -> dict[str, torch.Tensor]:
-        total_objectness = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
-        total_classification = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
-        total_score = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
-        total_no_match = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
-        total_box_l1 = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
-        total_box_giou = torch.tensor(0.0, device=predictions[0].pred_boxes.device)
+        device = predictions[0].pred_boxes_xyxy.device
+        total_rpn_objectness = torch.tensor(0.0, device=device)
+        total_rpn_box = torch.tensor(0.0, device=device)
+        total_classification = torch.tensor(0.0, device=device)
+        total_box_l1 = torch.tensor(0.0, device=device)
+        total_box_giou = torch.tensor(0.0, device=device)
 
         for prediction, episode in zip(predictions, episodes):
-            num_queries, num_classes = prediction.class_logits.shape
-            assigned_gt = dense_center_assign(
-                prediction.proposal_centers,
+            total_rpn_objectness = total_rpn_objectness + prediction.aux_losses.get(
+                "loss_rpn_objectness",
+                torch.tensor(0.0, device=device),
+            )
+            total_rpn_box = total_rpn_box + prediction.aux_losses.get(
+                "loss_rpn_box_reg",
+                torch.tensor(0.0, device=device),
+            )
+            labels, matched_gt = _assign_roi_targets(
+                prediction.proposal_boxes_xyxy,
                 episode.query_boxes,
-                topk=self.dense_topk,
-                center_radius=self.center_sampling_radius,
+                episode.query_episode_class_ids,
+                fg_iou_thresh=self.roi_fg_iou_thresh,
+                bg_iou_thresh=self.roi_bg_iou_thresh,
             )
-            assigned_all_gt = dense_center_assign(
-                prediction.proposal_centers,
-                episode.query_all_boxes,
-                topk=self.dense_topk,
-                center_radius=self.center_sampling_radius,
+            sampled_idx = _sample_indices(
+                labels,
+                batch_size_per_image=self.roi_batch_size_per_image,
+                positive_fraction=self.roi_positive_fraction,
             )
-            positive_mask = assigned_gt >= 0
-            matched_pred_idx = torch.nonzero(positive_mask, as_tuple=False).squeeze(-1)
-            matched_gt_idx = assigned_gt[matched_pred_idx] if matched_pred_idx.numel() > 0 else assigned_gt.new_empty(0)
+            if sampled_idx.numel() == 0:
+                total_classification = total_classification + prediction.class_logits.sum() * 0.0
+                total_box_l1 = total_box_l1 + prediction.box_deltas.sum() * 0.0
+                total_box_giou = total_box_giou + prediction.pred_boxes_xyxy.sum() * 0.0
+                continue
 
-            objectness_targets = torch.zeros(num_queries, device=prediction.objectness_logits.device)
-            objectness_weights = torch.ones_like(objectness_targets)
-            if matched_pred_idx.numel() > 0:
-                objectness_targets[matched_pred_idx] = 1.0
-            non_prompt_mask = assigned_all_gt >= 0
-            if episode.query_all_dataset_class_ids.numel() > 0 and non_prompt_mask.any():
-                prompt_dataset_ids = set(episode.episode_dataset_class_ids.tolist())
-                matched_all_dataset_ids = episode.query_all_dataset_class_ids[assigned_all_gt[non_prompt_mask]]
-                non_prompt_indices = torch.nonzero(non_prompt_mask, as_tuple=False).squeeze(-1)
-                ignore_indices = [
-                    pred_idx
-                    for pred_idx, dataset_id in zip(non_prompt_indices.tolist(), matched_all_dataset_ids.tolist())
-                    if dataset_id not in prompt_dataset_ids
-                ]
-                if ignore_indices:
-                    objectness_weights[ignore_indices] = 0.0
-            total_objectness = total_objectness + sigmoid_focal_binary_loss(
-                prediction.objectness_logits,
-                objectness_targets,
-                weights=objectness_weights,
+            sampled_labels = labels[sampled_idx]
+            total_classification = total_classification + F.cross_entropy(
+                prediction.class_logits[sampled_idx],
+                sampled_labels,
             )
 
-            class_targets = torch.zeros_like(prediction.class_logits)
-            class_weights = torch.full_like(prediction.class_logits, self.background_class_weight)
-            no_match_targets = torch.ones(num_queries, device=prediction.no_match_logit.device)
-            if matched_pred_idx.numel() > 0:
-                matched_gt_episode_ids = episode.query_episode_class_ids[matched_gt_idx]
-                for pred_idx, episode_class_id in zip(matched_pred_idx.tolist(), matched_gt_episode_ids.tolist()):
-                    class_targets[pred_idx, episode_class_id] = 1.0
-                    class_weights[pred_idx, :] = 1.0
-                    no_match_targets[pred_idx] = 0.0
-            total_classification = total_classification + sigmoid_focal_binary_loss(
-                prediction.class_logits,
-                class_targets,
-                weights=class_weights,
-            )
-            total_score = total_score + sigmoid_focal_binary_loss(
-                prediction.score_logits,
-                class_targets,
-                weights=class_weights * 0.25,
-            )
-            total_no_match = total_no_match + sigmoid_focal_binary_loss(
-                prediction.no_match_logit,
-                no_match_targets,
-            )
-
-            if matched_pred_idx.numel() > 0:
-                matched_pred_boxes = prediction.pred_boxes_xyxy[matched_pred_idx]
-                matched_gt_boxes = episode.query_boxes[matched_gt_idx]
-                total_box_l1 = total_box_l1 + F.l1_loss(matched_pred_boxes, matched_gt_boxes)
-                total_box_giou = total_box_giou + giou_loss(matched_pred_boxes, matched_gt_boxes)
+            positive_idx = sampled_idx[sampled_labels > 0]
+            if positive_idx.numel() == 0:
+                total_box_l1 = total_box_l1 + prediction.box_deltas.sum() * 0.0
+                total_box_giou = total_box_giou + prediction.pred_boxes_xyxy.sum() * 0.0
+                continue
+            gt_idx = matched_gt[positive_idx]
+            pred_boxes = prediction.pred_boxes_xyxy[positive_idx]
+            gt_boxes = episode.query_boxes[gt_idx]
+            total_box_l1 = total_box_l1 + F.l1_loss(pred_boxes, gt_boxes)
+            total_box_giou = total_box_giou + giou_loss(pred_boxes, gt_boxes)
 
         batch_size = max(len(predictions), 1)
         total_loss = (
-            self.objectness_weight * total_objectness
+            self.rpn_objectness_weight * total_rpn_objectness
+            + self.rpn_box_weight * total_rpn_box
             + self.classification_weight * total_classification
-            + self.score_weight * total_score
-            + self.no_match_weight * total_no_match
             + self.box_l1_weight * total_box_l1
             + self.box_giou_weight * total_box_giou
         ) / batch_size
         return {
             "loss": total_loss,
-            "loss_objectness": total_objectness / batch_size,
+            "loss_rpn_objectness": total_rpn_objectness / batch_size,
+            "loss_rpn_box_reg": total_rpn_box / batch_size,
             "loss_classification": total_classification / batch_size,
-            "loss_score": total_score / batch_size,
-            "loss_no_match": total_no_match / batch_size,
             "loss_box_l1": total_box_l1 / batch_size,
             "loss_box_giou": total_box_giou / batch_size,
         }
