@@ -1,4 +1,4 @@
-from .config import AppConfig, DatasetConfig, EpisodeSamplingConfig, ModelConfig, TrainConfig, load_app_config
+from .config import AppConfig, DatasetConfig, EpisodeSamplingConfig, LossConfig, ModelConfig, TrainConfig, load_app_config
 from .structures import EpisodePrediction, EpisodeSample, PromptMemory
 
 __all__ = [
@@ -8,6 +8,7 @@ __all__ = [
     "AppConfig",
     "DatasetConfig",
     "EpisodeSamplingConfig",
+    "LossConfig",
     "ModelConfig",
     "TrainConfig",
     "load_app_config",

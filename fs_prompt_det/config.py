@@ -61,6 +61,21 @@ class TrainConfig:
 
 
 @dataclass(slots=True)
+class LossConfig:
+    objectness_weight: float = 1.0
+    classification_weight: float = 2.0
+    score_weight: float = 0.1
+    no_match_weight: float = 2.0
+    box_l1_weight: float = 3.0
+    box_giou_weight: float = 1.5
+    background_class_weight: float = 1.0
+    non_prompt_class_weight: float = 1.0
+    supervise_non_prompt_as_negative: bool = True
+    dense_topk: int = 9
+    center_sampling_radius: float = 0.5
+
+
+@dataclass(slots=True)
 class DatasetConfig:
     train_list: str = ""
     val_list: str = ""
@@ -79,6 +94,7 @@ class AppConfig:
     episode: EpisodeSamplingConfig
     model: ModelConfig
     train: TrainConfig
+    loss: LossConfig
 
 
 def _build_dataclass(cls, values: dict[str, Any]):
@@ -93,6 +109,7 @@ def load_app_config(path: str | Path) -> AppConfig:
     episode = _build_dataclass(EpisodeSamplingConfig, raw.get("episode", {}))
     model = _build_dataclass(ModelConfig, raw.get("model", {}))
     train = _build_dataclass(TrainConfig, raw.get("train", {}))
+    loss = _build_dataclass(LossConfig, raw.get("loss", {}))
     if model.image_size != episode.image_size:
         model.image_size = episode.image_size
-    return AppConfig(dataset=dataset, episode=episode, model=model, train=train)
+    return AppConfig(dataset=dataset, episode=episode, model=model, train=train, loss=loss)

@@ -49,7 +49,7 @@ class PromptConditionedDetector(nn.Module):
             episode_embeddings = proposal_embeddings[episode_idx]
             episode_objectness_logits = objectness_logits[episode_idx]
             episode_pred_boxes = pred_boxes[episode_idx]
-            class_logits, no_match_logit, global_logits, local_logits, scores = self.matcher(
+            class_logits, score_logits, no_match_logit, global_logits, local_logits, scores = self.matcher(
                 episode_embeddings,
                 episode_objectness_logits,
                 prompt_memory,
@@ -63,6 +63,7 @@ class PromptConditionedDetector(nn.Module):
                     proposal_level_ids=proposal_level_ids,
                     objectness_logits=episode_objectness_logits,
                     class_logits=class_logits,
+                    score_logits=score_logits,
                     no_match_logit=no_match_logit,
                     global_logits=global_logits,
                     local_logits=local_logits,

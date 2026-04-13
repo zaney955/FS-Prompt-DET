@@ -40,6 +40,7 @@ class EpisodePrediction:
     proposal_level_ids: torch.Tensor
     objectness_logits: torch.Tensor
     class_logits: torch.Tensor
+    score_logits: torch.Tensor
     no_match_logit: torch.Tensor
     global_logits: torch.Tensor
     local_logits: torch.Tensor

@@ -156,7 +156,7 @@ def main() -> None:
         if device.type == "cuda":
             ddp_kwargs.update({"device_ids": [local_rank], "output_device": local_rank})
         model = DistributedDataParallel(model, **ddp_kwargs)
-    criterion = PromptDetectionLoss()
+    criterion = PromptDetectionLoss(**dataclasses.asdict(config.loss))
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=config.train.lr,
