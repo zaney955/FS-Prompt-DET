@@ -1,0 +1,81 @@
+[dataset]
+type = "yolo_txt"
+train_list = "/media/yzy/TogeeWork/sync/yzy_win_datas/Shanghai4C/GeneralCOMP/txtpath_4090_server/train.txt"
+val_list = "/media/yzy/TogeeWork/sync/yzy_win_datas/Shanghai4C/GeneralCOMP/txtpath_4090_server/val.txt"
+labels_dir = "/media/yzy/TogeeWork/sync/yzy_win_datas/Shanghai4C/GeneralCOMP/labels"
+train_length = 0
+val_length = 0
+class_names = [
+  "C_BP",
+  "C_BPLJ",
+  "C_CG_DOWN",
+  "C_CG_UP",
+  "C_CLSDLJXJ",
+  "C_CLSDXXJ",
+  "C_CLSZ",
+  "C_CLSZXMJXJ",
+  "C_DEZCLJ",
+  "C_DLJX",
+  "C_DLJXJ",
+  "C_DTLXG",
+  "C_DWH",
+  "C_DWXJ",
+  "C_DWZZ",
+  "C_JCXDLJXJ",
+  "C_JCXDXXJ",
+  "C_JCXZXMJXJ",
+  "C_JYZ",
+  "C_PWBDZ",
+  "C_PWXZZ",
+  "C_SEZCLJ",
+  "C_STLXG",
+  "C_STTG",
+  "C_TGDE",
+  "C_TGSE",
+  "C_TGXJ",
+  "C_WBGT",
+  "C_XDCG_DOWN",
+  "C_XDCG_UP",
+  "C_XJ",
+  "C_XWBDZ",
+  "C_XZCG",
+  "C_ZCLJ",
+  "C_ZTDX",
+  "C_ZZBG",
+]
+
+[episode]
+image_size = 224
+min_prompt_classes = 1
+max_prompt_classes = 3
+prompt_instances_per_class = 2
+query_negative_prob = 0.25
+min_class_instances = 4
+max_objects_per_image = 6
+seed = 13
+
+[model]
+image_size = 224
+patch_size = 16
+hidden_dim = 256
+backbone_depth = 4
+backbone_heads = 8
+num_feature_levels = 3
+num_queries = 100
+decoder_layers = 4
+roi_size = 7
+max_prompt_tokens = 64
+dropout = 0.1
+
+[train]
+epochs = 2
+batch_size = 2
+steps_per_epoch = 20
+eval_steps = 10
+lr = 0.0002
+weight_decay = 0.0001
+grad_clip_norm = 1.0
+device = "cuda"
+log_interval = 10
+num_workers = 0
+
