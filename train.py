@@ -1,17 +1,27 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+from pathlib import Path
 
 import torch
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
+from fs_prompt_det.checkpointing import (
+    append_history,
+    load_checkpoint,
+    resolve_resume_path,
+    save_checkpoint,
+    snapshot_config,
+)
 from fs_prompt_det.config import AppConfig, load_app_config
 from fs_prompt_det.data import YoloTxtEpisodeDataset, collate_episodes
 from fs_prompt_det.distributed import (
     barrier,
     cleanup_distributed,
+    configure_visible_gpus,
     distributed_enabled,
     get_rank,
     get_world_size,
@@ -46,7 +56,7 @@ def build_datasets(config: AppConfig):
     return train_dataset, eval_dataset
 
 
-def maybe_prewarm_resize_cache(config: AppConfig) -> None:
+def maybe_prewarm_resize_cache(config: AppConfig, device: torch.device) -> None:
     if not config.dataset.resize_cache_enabled:
         return
     if is_main_process():
@@ -62,7 +72,7 @@ def maybe_prewarm_resize_cache(config: AppConfig) -> None:
             f"total={stats['total']} hits={stats['hits']} misses={stats['misses']} errors={stats['errors']}"
         )
     if distributed_enabled():
-        barrier()
+        barrier(device)
 
 
 def parse_args() -> argparse.Namespace:
@@ -71,12 +81,21 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _compute_best_score(metrics: dict[str, float]) -> float:
+    return 0.9 * metrics.get("map50_95", 0.0) + 0.1 * metrics.get("ap50", 0.0)
+
+
 def main() -> None:
     args = parse_args()
     config = load_app_config(args.config)
+    visible_gpu_ids = configure_visible_gpus(config.train.gpu_ids)
     device, local_rank = setup_distributed(config.train.device)
     seed_everything(config.episode.seed + get_rank())
-    maybe_prewarm_resize_cache(config)
+    output_dir = Path(config.train.output_dir)
+    if is_main_process():
+        output_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_config(args.config, output_dir)
+    maybe_prewarm_resize_cache(config, device)
     train_dataset, eval_dataset = build_datasets(config)
     train_sampler = None
     if distributed_enabled():
@@ -109,7 +128,9 @@ def main() -> None:
 
     model = PromptConditionedDetector(config.model).to(device)
     if distributed_enabled():
-        ddp_kwargs = {"device_ids": [local_rank], "output_device": local_rank} if device.type == "cuda" else {}
+        ddp_kwargs = {"find_unused_parameters": config.train.ddp_find_unused_parameters}
+        if device.type == "cuda":
+            ddp_kwargs.update({"device_ids": [local_rank], "output_device": local_rank})
         model = DistributedDataParallel(model, **ddp_kwargs)
     criterion = PromptDetectionLoss()
     optimizer = torch.optim.AdamW(
@@ -117,15 +138,34 @@ def main() -> None:
         lr=config.train.lr,
         weight_decay=config.train.weight_decay,
     )
+    amp_enabled = config.train.amp_enabled and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+    start_epoch = 0
+    best_score = float("-inf")
+    best_metrics: dict[str, float] = {}
+    checkpoint_model = model.module if isinstance(model, DistributedDataParallel) else model
+    resume_path = resolve_resume_path(output_dir, config.train.resume, config.train.auto_resume)
+    if resume_path is not None:
+        checkpoint = load_checkpoint(
+            resume_path,
+            checkpoint_model,
+            optimizer=optimizer,
+            scaler=scaler,
+            map_location=device,
+        )
+        start_epoch = int(checkpoint.get("epoch", -1)) + 1
+        best_score = float(checkpoint.get("best_score", float("-inf")))
+        best_metrics = checkpoint.get("best_metrics", {})
 
     try:
         if is_main_process():
             print(
                 f"train_dataset=yolo_txt eligible_classes={len(train_dataset.eligible_classes)} "
                 f"train_images={len(train_dataset.image_ids)} val_images={len(eval_dataset.image_ids)} "
-                f"world_size={get_world_size()}"
+                f"world_size={get_world_size()} visible_gpu_ids={visible_gpu_ids} amp_enabled={amp_enabled} "
+                f"resume={str(resume_path) if resume_path is not None else 'none'}"
             )
-        for epoch in range(config.train.epochs):
+        for epoch in range(start_epoch, config.train.epochs):
             train_dataset.set_epoch(epoch)
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
@@ -135,11 +175,14 @@ def main() -> None:
                 criterion,
                 optimizer,
                 device=device,
+                scaler=scaler,
                 grad_clip_norm=config.train.grad_clip_norm,
                 steps_per_epoch=config.train.steps_per_epoch,
+                amp_enabled=amp_enabled,
+                amp_dtype=config.train.amp_dtype,
             )
             train_metrics = reduce_metrics_dict(train_metrics, device)
-            barrier()
+            barrier(device)
             if is_main_process() and eval_loader is not None:
                 eval_model = model.module if isinstance(model, DistributedDataParallel) else model
                 eval_dataset.set_epoch(epoch)
@@ -149,9 +192,46 @@ def main() -> None:
                     criterion,
                     device=device,
                     steps=config.train.eval_steps,
+                    amp_enabled=amp_enabled,
+                    amp_dtype=config.train.amp_dtype,
                 )
-                print(f"epoch={epoch} train={train_metrics} eval={eval_metrics}")
-            barrier()
+                score = _compute_best_score(eval_metrics)
+                improved = score >= best_score
+                if improved:
+                    best_score = score
+                    best_metrics = dict(eval_metrics)
+                config_dict = dataclasses.asdict(config)
+                save_checkpoint(
+                    output_dir / "last.pt",
+                    eval_model,
+                    optimizer,
+                    scaler,
+                    epoch=epoch,
+                    best_score=best_score,
+                    best_metrics=best_metrics,
+                    config_dict=config_dict,
+                )
+                if improved:
+                    save_checkpoint(
+                        output_dir / "best.pt",
+                        eval_model,
+                        optimizer,
+                        scaler,
+                        epoch=epoch,
+                        best_score=best_score,
+                        best_metrics=best_metrics,
+                        config_dict=config_dict,
+                    )
+                record = {
+                    "epoch": epoch,
+                    "best_score": best_score,
+                    "current_score": score,
+                    "train": train_metrics,
+                    "eval": eval_metrics,
+                }
+                append_history(output_dir, record)
+                print(f"epoch={epoch} train={train_metrics} eval={eval_metrics} score={score:.6f} best={best_score:.6f}")
+            barrier(device)
     finally:
         cleanup_distributed()
 

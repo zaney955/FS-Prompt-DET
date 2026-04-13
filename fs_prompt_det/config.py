@@ -43,6 +43,13 @@ class TrainConfig:
     weight_decay: float = 1e-4
     grad_clip_norm: float = 1.0
     device: str = "cuda"
+    gpu_ids: str = ""
+    amp_enabled: bool = True
+    amp_dtype: str = "float16"
+    ddp_find_unused_parameters: bool = True
+    output_dir: str = "./outputs/default"
+    resume: str = ""
+    auto_resume: bool = True
     log_interval: int = 10
     num_workers: int = 0
 
