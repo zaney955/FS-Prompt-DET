@@ -91,42 +91,120 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _compute_best_score(metrics: dict[str, float]) -> float:
-    return 0.9 * metrics.get("map50_95", 0.0) + 0.1 * metrics.get("ap50", 0.0)
+def _compute_best_map_score(metrics: dict[str, float]) -> float:
+    return float(metrics.get("map50_95", 0.0))
 
 
 def _compute_best_f1_score(metrics: dict[str, float]) -> float:
     return float(metrics.get("best_f1_sweep", metrics.get("f1_50", 0.0)))
 
 
-def _compute_best_precision_score(metrics: dict[str, float]) -> float:
-    return float(metrics.get("best_precision_sweep", metrics.get("precision50", 0.0)))
+def _compute_deploy_selection(metrics: dict[str, object], config: AppConfig) -> dict[str, float | bool]:
+    threshold_metrics = metrics.get("threshold_sweep", {})
+    if not isinstance(threshold_metrics, dict) or not threshold_metrics:
+        return {
+            "deploy_threshold": float(config.postprocess.score_threshold),
+            "deploy_score": 0.0,
+            "precision@deploy": 0.0,
+            "recall@deploy": 0.0,
+            "f1@deploy": 0.0,
+            "b_neg@deploy": 0.0,
+            "b_abs@deploy": 0.0,
+            "negative_query_any_fp_rate@deploy": 1.0,
+            "absent_class_fp_rate@deploy": float(metrics.get("absent_class_fp_rate", 0.0)),
+            "deploy_candidate_passed": False,
+        }
+
+    def deploy_score_for(values: dict[str, float]) -> float:
+        return (
+            config.fitness.deploy_f1_weight * float(values.get("f1", 0.0))
+            + config.fitness.deploy_b_abs_weight * float(values.get("b_abs", 0.0))
+            + config.fitness.deploy_precision_weight * float(values.get("precision", 0.0))
+            + config.fitness.deploy_b_neg_weight * float(values.get("b_neg", 0.0))
+        )
+
+    parsed_thresholds: list[tuple[float, dict[str, float], bool]] = []
+    for threshold_key, values in threshold_metrics.items():
+        if not isinstance(values, dict):
+            continue
+        threshold = float(threshold_key)
+        recall = float(values.get("recall", 0.0))
+        b_abs = float(values.get("b_abs", 0.0))
+        passed = recall >= config.fitness.recall_gate and b_abs >= config.fitness.b_abs_gate
+        parsed_thresholds.append((threshold, values, passed))
+
+    if not parsed_thresholds:
+        return {
+            "deploy_threshold": float(config.postprocess.score_threshold),
+            "deploy_score": 0.0,
+            "precision@deploy": 0.0,
+            "recall@deploy": 0.0,
+            "f1@deploy": 0.0,
+            "b_neg@deploy": 0.0,
+            "b_abs@deploy": 0.0,
+            "negative_query_any_fp_rate@deploy": 1.0,
+            "absent_class_fp_rate@deploy": float(metrics.get("absent_class_fp_rate", 0.0)),
+            "deploy_candidate_passed": False,
+        }
+
+    passed_candidates = [(thr, vals) for thr, vals, passed in parsed_thresholds if passed]
+    fallback_candidates = [(thr, vals) for thr, vals, _ in parsed_thresholds]
+    deploy_candidates = passed_candidates if passed_candidates else fallback_candidates
+    deploy_threshold, deploy_values = max(deploy_candidates, key=lambda item: deploy_score_for(item[1]))
+    return {
+        "deploy_threshold": float(deploy_threshold),
+        "deploy_score": float(deploy_score_for(deploy_values)),
+        "precision@deploy": float(deploy_values.get("precision", 0.0)),
+        "recall@deploy": float(deploy_values.get("recall", 0.0)),
+        "f1@deploy": float(deploy_values.get("f1", 0.0)),
+        "b_neg@deploy": float(deploy_values.get("b_neg", 0.0)),
+        "b_abs@deploy": float(deploy_values.get("b_abs", 0.0)),
+        "negative_query_any_fp_rate@deploy": float(deploy_values.get("negative_query_any_fp_rate", 1.0)),
+        "absent_class_fp_rate@deploy": float(deploy_values.get("absent_class_fp_rate", 0.0)),
+        "deploy_candidate_passed": bool(passed_candidates),
+    }
+
+
+def _compute_best_fitness(metrics: dict[str, object], config: AppConfig) -> tuple[float, dict[str, float | bool]]:
+    deploy = _compute_deploy_selection(metrics, config)
+    best_fitness = (
+        config.fitness.best_deploy_weight * float(deploy["deploy_score"])
+        + config.fitness.best_map_weight * float(metrics.get("map50_95", 0.0))
+    )
+    return best_fitness, deploy
 
 
 def _summarize_history_record(
     epoch: int,
     train_metrics: dict[str, float],
     eval_metrics: dict[str, float],
-    best_score: float,
+    best_fitness: float,
+    best_map_score: float,
     best_f1_score: float,
-    best_precision_score: float,
+    deploy_metrics: dict[str, float | bool],
 ) -> dict[str, object]:
     return {
         "epoch": epoch,
         "train_loss": float(train_metrics.get("loss", 0.0)),
-        "map_score": best_score,
+        "best_fitness": best_fitness,
+        "best_map_score": best_map_score,
         "best_f1_score": best_f1_score,
-        "best_precision_score": best_precision_score,
         "eval": {
             "ap50": float(eval_metrics.get("ap50", 0.0)),
             "map50_95": float(eval_metrics.get("map50_95", 0.0)),
             "precision50": float(eval_metrics.get("precision50", 0.0)),
             "recall50": float(eval_metrics.get("recall50", 0.0)),
             "f1_50": float(eval_metrics.get("f1_50", 0.0)),
-            "best_precision_sweep": float(eval_metrics.get("best_precision_sweep", 0.0)),
-            "best_precision_threshold": float(eval_metrics.get("best_precision_threshold", 0.0)),
             "best_f1_sweep": float(eval_metrics.get("best_f1_sweep", 0.0)),
             "best_f1_threshold": float(eval_metrics.get("best_f1_threshold", 0.0)),
+            "deploy_threshold": float(deploy_metrics.get("deploy_threshold", 0.0)),
+            "deploy_score": float(deploy_metrics.get("deploy_score", 0.0)),
+            "precision@deploy": float(deploy_metrics.get("precision@deploy", 0.0)),
+            "recall@deploy": float(deploy_metrics.get("recall@deploy", 0.0)),
+            "f1@deploy": float(deploy_metrics.get("f1@deploy", 0.0)),
+            "b_neg@deploy": float(deploy_metrics.get("b_neg@deploy", 0.0)),
+            "b_abs@deploy": float(deploy_metrics.get("b_abs@deploy", 0.0)),
+            "negative_query_any_fp_rate": float(eval_metrics.get("negative_query_any_fp_rate", 0.0)),
             "absent_class_fp_rate": float(eval_metrics.get("absent_class_fp_rate", 0.0)),
             "avg_best_iou_top20": float(eval_metrics.get("avg_best_iou_top20", 0.0)),
         },
@@ -154,6 +232,7 @@ def main() -> None:
     if is_main_process():
         print("[startup] building episodic datasets", flush=True)
     train_dataset, eval_dataset = build_datasets(config)
+    eval_dataset.set_epoch(0)
     train_sampler = None
     if distributed_enabled():
         train_sampler = DistributedSampler(
@@ -203,10 +282,10 @@ def main() -> None:
     amp_enabled = config.train.amp_enabled and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
     start_epoch = 0
-    best_score = float("-inf")
-    best_metrics: dict[str, float] = {}
+    best_fitness = float("-inf")
+    best_map_score = float("-inf")
+    best_metrics: dict[str, float | dict[str, float] | bool] = {}
     best_f1_score = float("-inf")
-    best_precision_score = float("-inf")
     checkpoint_model = model.module if isinstance(model, DistributedDataParallel) else model
     resume_path = resolve_resume_path(output_dir, config.train.resume, config.train.auto_resume)
     if resume_path is not None:
@@ -218,10 +297,10 @@ def main() -> None:
             map_location=device,
         )
         start_epoch = int(checkpoint.get("epoch", -1)) + 1
-        best_score = float(checkpoint.get("best_score", float("-inf")))
+        best_fitness = float(checkpoint.get("best_fitness", checkpoint.get("best_score", float("-inf"))))
+        best_map_score = float(checkpoint.get("best_map_score", float("-inf")))
         best_metrics = checkpoint.get("best_metrics", {})
         best_f1_score = float(checkpoint.get("best_f1_score", float("-inf")))
-        best_precision_score = float(checkpoint.get("best_precision_score", float("-inf")))
 
     try:
         if is_main_process():
@@ -254,7 +333,6 @@ def main() -> None:
             barrier(device)
             if is_main_process() and eval_loader is not None:
                 eval_model = model.module if isinstance(model, DistributedDataParallel) else model
-                eval_dataset.set_epoch(epoch)
                 eval_metrics = evaluate(
                     eval_model,
                     eval_loader,
@@ -274,19 +352,20 @@ def main() -> None:
                     epoch=epoch,
                     log_interval=config.train.log_interval,
                 )
-                score = _compute_best_score(eval_metrics)
+                current_best_fitness, deploy_metrics = _compute_best_fitness(eval_metrics, config)
+                map_score = _compute_best_map_score(eval_metrics)
                 f1_score = _compute_best_f1_score(eval_metrics)
-                precision_score = _compute_best_precision_score(eval_metrics)
-                improved = score >= best_score
+                improved = bool(deploy_metrics["deploy_candidate_passed"]) and current_best_fitness >= best_fitness
+                improved_map = map_score >= best_map_score
                 improved_f1 = f1_score >= best_f1_score
-                improved_precision = precision_score >= best_precision_score
                 if improved:
-                    best_score = score
+                    best_fitness = current_best_fitness
                     best_metrics = dict(eval_metrics)
+                    best_metrics.update(deploy_metrics)
+                if improved_map:
+                    best_map_score = map_score
                 if improved_f1:
                     best_f1_score = f1_score
-                if improved_precision:
-                    best_precision_score = precision_score
                 config_dict = dataclasses.asdict(config)
                 save_checkpoint(
                     output_dir / "last.pt",
@@ -294,12 +373,15 @@ def main() -> None:
                     optimizer,
                     scaler,
                     epoch=epoch,
-                    best_score=best_score,
+                    best_score=best_fitness,
                     best_metrics=best_metrics,
                     config_dict=config_dict,
                     extra_state={
+                        "best_fitness": best_fitness,
+                        "best_map_score": best_map_score,
                         "best_f1_score": best_f1_score,
-                        "best_precision_score": best_precision_score,
+                        "deploy_metrics": deploy_metrics,
+                        "best_deploy_threshold": deploy_metrics["deploy_threshold"],
                     },
                 )
                 if improved:
@@ -309,12 +391,32 @@ def main() -> None:
                         optimizer,
                         scaler,
                         epoch=epoch,
-                        best_score=best_score,
+                        best_score=best_fitness,
                         best_metrics=best_metrics,
                         config_dict=config_dict,
                         extra_state={
+                            "best_fitness": best_fitness,
+                            "best_map_score": best_map_score,
                             "best_f1_score": best_f1_score,
-                            "best_precision_score": best_precision_score,
+                            "deploy_metrics": deploy_metrics,
+                            "best_deploy_threshold": deploy_metrics["deploy_threshold"],
+                        },
+                    )
+                if improved_map:
+                    save_checkpoint(
+                        output_dir / "best_map.pt",
+                        eval_model,
+                        optimizer,
+                        scaler,
+                        epoch=epoch,
+                        best_score=best_map_score,
+                        best_metrics=eval_metrics,
+                        config_dict=config_dict,
+                        extra_state={
+                            "best_map_score": best_map_score,
+                            "best_fitness": best_fitness,
+                            "best_f1_score": best_f1_score,
+                            "deploy_metrics": deploy_metrics,
                         },
                     )
                 if improved_f1:
@@ -328,36 +430,27 @@ def main() -> None:
                         best_metrics=eval_metrics,
                         config_dict=config_dict,
                         extra_state={
+                            "best_map_score": best_map_score,
+                            "best_fitness": best_fitness,
                             "best_f1_score": best_f1_score,
-                            "best_precision_score": best_precision_score,
-                        },
-                    )
-                if improved_precision:
-                    save_checkpoint(
-                        output_dir / "best_precision.pt",
-                        eval_model,
-                        optimizer,
-                        scaler,
-                        epoch=epoch,
-                        best_score=best_precision_score,
-                        best_metrics=eval_metrics,
-                        config_dict=config_dict,
-                        extra_state={
-                            "best_f1_score": best_f1_score,
-                            "best_precision_score": best_precision_score,
+                            "deploy_metrics": deploy_metrics,
+                            "best_f1_threshold": eval_metrics.get("best_f1_threshold", 0.0),
                         },
                     )
                 record = _summarize_history_record(
                     epoch=epoch,
                     train_metrics=train_metrics,
                     eval_metrics=eval_metrics,
-                    best_score=best_score,
+                    best_fitness=best_fitness,
+                    best_map_score=best_map_score,
                     best_f1_score=best_f1_score,
-                    best_precision_score=best_precision_score,
+                    deploy_metrics=deploy_metrics,
                 )
                 append_history(output_dir, record)
                 print(
-                    f"epoch={epoch} train={train_metrics} eval={eval_metrics} score={score:.6f} best={best_score:.6f}",
+                    f"epoch={epoch} train={train_metrics} eval={eval_metrics} "
+                    f"fitness={current_best_fitness:.6f} deploy={deploy_metrics['deploy_threshold']:.3f} "
+                    f"best={best_fitness:.6f}",
                     flush=True,
                 )
             barrier(device)

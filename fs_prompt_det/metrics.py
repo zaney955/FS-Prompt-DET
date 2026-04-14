@@ -152,6 +152,9 @@ class EpisodeEvaluator:
         self.sweep_tp = {threshold: 0 for threshold in self.threshold_sweep}
         self.sweep_fp = {threshold: 0 for threshold in self.threshold_sweep}
         self.sweep_fn = {threshold: 0 for threshold in self.threshold_sweep}
+        self.sweep_absent_class_fp = {threshold: 0 for threshold in self.threshold_sweep}
+        self.negative_query_episode_count = 0
+        self.sweep_negative_query_any_fp = {threshold: 0 for threshold in self.threshold_sweep}
         self.ap_values: dict[float, list[float]] = {threshold: [] for threshold in self.iou_thresholds}
         self.max_score_sum = 0.0
         self.scored_class_count = 0
@@ -160,6 +163,8 @@ class EpisodeEvaluator:
 
     def update(self, predictions: list[EpisodePrediction], episodes: list[EpisodeSample]) -> None:
         for prediction, episode in zip(predictions, episodes):
+            negative_query = bool(episode.metadata.get("negative_query", False))
+            negative_query_any_fp = {threshold: False for threshold in self.threshold_sweep}
             for class_id in range(episode.num_episode_classes):
                 gt_mask = episode.query_episode_class_ids == class_id
                 gt_boxes = episode.query_boxes[gt_mask]
@@ -182,8 +187,12 @@ class EpisodeEvaluator:
                     self.absent_class_count += 1
                     for threshold in self.threshold_sweep:
                         op_keep = pred_scores >= threshold
-                        self.absent_class_fp += int(op_keep.sum().item()) if math.isclose(threshold, self.score_threshold) else 0
+                        fp_count = int(op_keep.sum().item())
+                        self.sweep_absent_class_fp[threshold] += fp_count
+                        self.absent_class_fp += fp_count if math.isclose(threshold, self.score_threshold) else 0
                         self.sweep_fp[threshold] += int(op_keep.sum().item())
+                        if negative_query and fp_count > 0:
+                            negative_query_any_fp[threshold] = True
                     continue
                 if pred_scores.numel() == 0:
                     self.fn += int(gt_boxes.size(0))
@@ -229,10 +238,16 @@ class EpisodeEvaluator:
                     self.sweep_tp[threshold] += tp
                     self.sweep_fp[threshold] += fp
                     self.sweep_fn[threshold] += fn
+                    if negative_query and fp > 0:
+                        negative_query_any_fp[threshold] = True
                     if math.isclose(threshold, self.score_threshold):
                         self.tp += tp
                         self.fp += fp
                         self.fn += fn
+            if negative_query:
+                self.negative_query_episode_count += 1
+                for threshold, has_fp in negative_query_any_fp.items():
+                    self.sweep_negative_query_any_fp[threshold] += int(has_fp)
 
     def summarize(self) -> dict[str, float]:
         precision = self.tp / max(self.tp + self.fp, 1)
@@ -252,10 +267,18 @@ class EpisodeEvaluator:
             sweep_precision = self.sweep_tp[threshold] / max(self.sweep_tp[threshold] + self.sweep_fp[threshold], 1)
             sweep_recall = self.sweep_tp[threshold] / max(self.sweep_tp[threshold] + self.sweep_fn[threshold], 1)
             sweep_f1 = (2 * sweep_precision * sweep_recall) / max(sweep_precision + sweep_recall, 1e-8)
+            absent_class_fp_rate = self.sweep_absent_class_fp[threshold] / max(self.absent_class_count, 1)
+            b_abs = 1.0 / (1.0 + absent_class_fp_rate)
+            negative_query_any_fp_rate = self.sweep_negative_query_any_fp[threshold] / max(self.negative_query_episode_count, 1)
+            b_neg = 1.0 - negative_query_any_fp_rate
             threshold_metrics[f"{threshold:.3f}"] = {
                 "precision": sweep_precision,
                 "recall": sweep_recall,
                 "f1": sweep_f1,
+                "negative_query_any_fp_rate": negative_query_any_fp_rate,
+                "b_neg": b_neg,
+                "absent_class_fp_rate": absent_class_fp_rate,
+                "b_abs": b_abs,
             }
             if sweep_precision > best_precision:
                 best_precision = sweep_precision
@@ -275,7 +298,17 @@ class EpisodeEvaluator:
             "best_f1_sweep": best_f1,
             "best_f1_threshold": best_f1_threshold,
             "threshold_sweep": threshold_metrics,
+            "negative_query_any_fp_rate": self.sweep_negative_query_any_fp[self.score_threshold] / max(self.negative_query_episode_count, 1)
+            if self.score_threshold in self.sweep_negative_query_any_fp
+            else 0.0,
+            "b_neg": 1.0
+            - (
+                self.sweep_negative_query_any_fp[self.score_threshold] / max(self.negative_query_episode_count, 1)
+                if self.score_threshold in self.sweep_negative_query_any_fp
+                else 0.0
+            ),
             "absent_class_fp_rate": self.absent_class_fp / max(self.absent_class_count, 1),
+            "b_abs": 1.0 / (1.0 + (self.absent_class_fp / max(self.absent_class_count, 1))),
             "avg_max_score": self.max_score_sum / max(self.scored_class_count, 1),
             "avg_best_iou_top20": self.best_iou_top20_sum / max(self.positive_class_count, 1),
         }

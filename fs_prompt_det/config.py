@@ -53,13 +53,25 @@ class TrainConfig:
 @dataclass(slots=True)
 class PostprocessConfig:
     score_threshold: float = 0.05
-    threshold_sweep: list[float] = field(default_factory=lambda: [0.05, 0.08, 0.1, 0.12, 0.15])
+    threshold_sweep: list[float] = field(default_factory=lambda: [0.05, 0.10, 0.15, 0.20, 0.25, 0.30])
     nms_iou_threshold: float = 0.5
     topk_per_class: int = 100
     rerank_iou_threshold: float = 0.6
     rerank_iou_weight: float = 0.15
     containment_threshold: float = 0.85
     containment_area_ratio: float = 0.6
+
+
+@dataclass(slots=True)
+class FitnessConfig:
+    recall_gate: float = 0.15
+    b_abs_gate: float = 0.75
+    deploy_f1_weight: float = 0.40
+    deploy_b_abs_weight: float = 0.35
+    deploy_precision_weight: float = 0.15
+    deploy_b_neg_weight: float = 0.10
+    best_deploy_weight: float = 0.85
+    best_map_weight: float = 0.15
 
 
 @dataclass(slots=True)
@@ -99,6 +111,7 @@ class AppConfig:
     model: ModelConfig
     train: TrainConfig
     postprocess: PostprocessConfig
+    fitness: FitnessConfig
     loss: LossConfig
 
 
@@ -115,7 +128,16 @@ def load_app_config(path: str | Path) -> AppConfig:
     model = _build_dataclass(ModelConfig, raw.get("model", {}))
     train = _build_dataclass(TrainConfig, raw.get("train", {}))
     postprocess = _build_dataclass(PostprocessConfig, raw.get("postprocess", {}))
+    fitness = _build_dataclass(FitnessConfig, raw.get("fitness", {}))
     loss = _build_dataclass(LossConfig, raw.get("loss", {}))
     if model.image_size != episode.image_size:
         model.image_size = episode.image_size
-    return AppConfig(dataset=dataset, episode=episode, model=model, train=train, postprocess=postprocess, loss=loss)
+    return AppConfig(
+        dataset=dataset,
+        episode=episode,
+        model=model,
+        train=train,
+        postprocess=postprocess,
+        fitness=fitness,
+        loss=loss,
+    )

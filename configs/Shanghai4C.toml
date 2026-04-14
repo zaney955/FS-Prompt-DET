@@ -76,7 +76,7 @@ grad_clip_norm = 1.0
 device = "cuda"
 gpu_ids = "0,1,2,3"
 amp_enabled = true
-output_dir = "./outputs/Shanghai4C/exp14"
+output_dir = "./outputs/Shanghai4C/exp15"
 resume = ""
 auto_resume = false
 log_interval = 2
@@ -84,13 +84,23 @@ num_workers = 4
 
 [postprocess]
 score_threshold = 0.05
-threshold_sweep = [0.05, 0.08, 0.1, 0.12, 0.15]
+threshold_sweep = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30]
 nms_iou_threshold = 0.5
 topk_per_class = 100
 rerank_iou_threshold = 0.6
 rerank_iou_weight = 0.15
 containment_threshold = 0.85
 containment_area_ratio = 0.6
+
+[fitness]
+recall_gate = 0.15
+b_abs_gate = 0.75
+deploy_f1_weight = 0.40
+deploy_b_abs_weight = 0.35
+deploy_precision_weight = 0.15
+deploy_b_neg_weight = 0.10
+best_deploy_weight = 0.85
+best_map_weight = 0.15
 
 [loss]
 rpn_objectness_weight = 1.0
