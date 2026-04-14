@@ -33,23 +33,13 @@ Multi-GPU training with `torchrun`:
 conda run -n yolov11 torchrun --nproc_per_node=4 train.py --config configs/Shanghai4C.toml
 ```
 
-Generate random prompt sets from a txt file or image directory:
-
-```bash
-conda run -n yolov11 python make_prompt_sets.py \
-  --input /path/to/train.txt \
-  --labels-dir /path/to/labels \
-  --output-dir ./prompt_sets \
-  --num-sets 20 \
-  --config configs/Shanghai4C.toml
-```
-
-Run batch prompt detection with a prompt set:
+Run batch prompt detection with prompt images and labels:
 
 ```bash
 conda run -n yolov11 python prompt_detect.py \
   --input /path/to/val.txt \
-  --prompt-set ./prompt_sets/prompt_set_0000.json \
+  --prompt-input /path/to/prompt_images.txt \
+  --prompt-labels-dir /path/to/prompt_labels \
   --config configs/Shanghai4C.toml \
   --weights ./outputs/Shanghai4C/exp14/best_precision.pt \
   --output ./outputs/prompt_detect/results.jsonl \
@@ -62,6 +52,8 @@ conda run -n yolov11 python prompt_detect.py \
 
 - The current baseline is a two-stage prompt-conditioned detector, not the earlier dense one-stage prototype.
 - Region proposals are class-agnostic; prompt classes are injected only at the ROI classification stage.
+- Prompt detection no longer depends on JSON prompt-set files; prompts are built directly from prompt images and their labels.
+- For prompt detection, VOC XML prompt labels use `<name>` as the class name; YOLO txt prompt labels use the numeric class id as the class name.
 - Training saves `last.pt`, `best.pt`, `best_f1.pt`, and `best_precision.pt`.
 - In multi-GPU mode, `batch_size` is per process / per GPU.
 - When `dataset.resize_cache_enabled = true`, the main process prewarms letterboxed image cache under `resize_cache_dir/imgsz_<image_size>/...` before dataset construction.

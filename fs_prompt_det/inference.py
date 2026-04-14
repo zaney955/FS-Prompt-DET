@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import torch
@@ -67,6 +68,117 @@ def find_label_path(labels_dir: str | Path, image_path: str | Path) -> Path:
     return Path(labels_dir) / f"{Path(image_path).stem}.txt"
 
 
+def find_supported_label_path(labels_dir: str | Path, image_path: str | Path) -> Path:
+    labels_dir = Path(labels_dir)
+    image_stem = Path(image_path).stem
+    txt_path = labels_dir / f"{image_stem}.txt"
+    xml_path = labels_dir / f"{image_stem}.xml"
+    if txt_path.exists():
+        return txt_path
+    if xml_path.exists():
+        return xml_path
+    raise FileNotFoundError(f"No label file found for {image_path} under {labels_dir} (.txt or .xml)")
+
+
+def load_voc_xml_labels(
+    label_path: str | Path,
+    class_names: list[str],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    label_path = Path(label_path)
+    if not label_path.exists():
+        return torch.empty(0, 4), torch.empty(0, dtype=torch.long)
+
+    class_name_to_id = {name: idx for idx, name in enumerate(class_names)}
+    root = ET.parse(label_path).getroot()
+    size_node = root.find("size")
+    if size_node is None:
+        raise ValueError(f"VOC xml missing <size>: {label_path}")
+    width_text = size_node.findtext("width")
+    height_text = size_node.findtext("height")
+    width = float(width_text) if width_text else 0.0
+    height = float(height_text) if height_text else 0.0
+    if width <= 0.0 or height <= 0.0:
+        raise ValueError(f"VOC xml has invalid size: {label_path}")
+
+    boxes: list[list[float]] = []
+    labels: list[int] = []
+    for obj in root.findall("object"):
+        class_name = (obj.findtext("name") or "").strip()
+        if not class_name:
+            continue
+        if class_name not in class_name_to_id:
+            raise KeyError(f"Unknown VOC class name '{class_name}' in {label_path}")
+        bndbox = obj.find("bndbox")
+        if bndbox is None:
+            continue
+        xmin = float(bndbox.findtext("xmin") or 0.0)
+        ymin = float(bndbox.findtext("ymin") or 0.0)
+        xmax = float(bndbox.findtext("xmax") or 0.0)
+        ymax = float(bndbox.findtext("ymax") or 0.0)
+        x1 = max(0.0, min(1.0, xmin / width))
+        y1 = max(0.0, min(1.0, ymin / height))
+        x2 = max(0.0, min(1.0, xmax / width))
+        y2 = max(0.0, min(1.0, ymax / height))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        boxes.append([x1, y1, x2, y2])
+        labels.append(class_name_to_id[class_name])
+    return torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4), torch.tensor(labels, dtype=torch.long)
+
+
+def load_voc_xml_annotations(label_path: str | Path) -> tuple[torch.Tensor, list[str]]:
+    label_path = Path(label_path)
+    if not label_path.exists():
+        return torch.empty(0, 4), []
+
+    root = ET.parse(label_path).getroot()
+    size_node = root.find("size")
+    if size_node is None:
+        raise ValueError(f"VOC xml missing <size>: {label_path}")
+    width_text = size_node.findtext("width")
+    height_text = size_node.findtext("height")
+    width = float(width_text) if width_text else 0.0
+    height = float(height_text) if height_text else 0.0
+    if width <= 0.0 or height <= 0.0:
+        raise ValueError(f"VOC xml has invalid size: {label_path}")
+
+    boxes: list[list[float]] = []
+    names: list[str] = []
+    for obj in root.findall("object"):
+        class_name = (obj.findtext("name") or "").strip()
+        if not class_name:
+            continue
+        bndbox = obj.find("bndbox")
+        if bndbox is None:
+            continue
+        xmin = float(bndbox.findtext("xmin") or 0.0)
+        ymin = float(bndbox.findtext("ymin") or 0.0)
+        xmax = float(bndbox.findtext("xmax") or 0.0)
+        ymax = float(bndbox.findtext("ymax") or 0.0)
+        x1 = max(0.0, min(1.0, xmin / width))
+        y1 = max(0.0, min(1.0, ymin / height))
+        x2 = max(0.0, min(1.0, xmax / width))
+        y2 = max(0.0, min(1.0, ymax / height))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        boxes.append([x1, y1, x2, y2])
+        names.append(class_name)
+    return torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4), names
+
+
+def load_image_annotations(
+    labels_dir: str | Path,
+    image_path: str | Path,
+    class_names: list[str],
+) -> tuple[torch.Tensor, torch.Tensor, Path]:
+    label_path = find_supported_label_path(labels_dir, image_path)
+    if label_path.suffix.lower() == ".xml":
+        boxes, labels = load_voc_xml_labels(label_path, class_names)
+    else:
+        boxes, labels = load_yolo_labels(label_path)
+    return boxes, labels, label_path
+
+
 def _load_letterboxed_image(image_path: Path, config: AppConfig) -> tuple[torch.Tensor, dict[str, float | int]]:
     cache_meta = None
     cached_image_path = None
@@ -125,42 +237,93 @@ def save_prompt_set(prompt_set: dict, output_path: str | Path) -> None:
         json.dump(prompt_set, handle, ensure_ascii=False, indent=2)
 
 
-def load_prompt_set(prompt_set_path: str | Path) -> dict:
-    with Path(prompt_set_path).open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+def build_prompt_tensors_from_sources(
+    prompt_input: str | Path,
+    labels_dir: str | Path,
+    config: AppConfig,
+) -> dict[str, object]:
+    prompt_image_paths = resolve_image_paths(prompt_input)
+    prompt_records: list[dict[str, object]] = []
+    prompt_class_keys: set[str] = set()
 
+    for image_path in prompt_image_paths:
+        label_path = find_supported_label_path(labels_dir, image_path)
+        if label_path.suffix.lower() == ".xml":
+            boxes, raw_names = load_voc_xml_annotations(label_path)
+            raw_ids: list[int | str] = raw_names
+            class_keys = [f"xml:{name}" for name in raw_names]
+            class_names = raw_names
+        else:
+            boxes, labels = load_yolo_labels(label_path)
+            raw_id_values = [int(label) for label in labels.tolist()]
+            raw_ids = raw_id_values
+            class_keys = [f"yolo:{class_id}" for class_id in raw_id_values]
+            class_names = [str(class_id) for class_id in raw_id_values]
+        if len(class_keys) == 0:
+            continue
+        prompt_records.append(
+            {
+                "image_path": Path(image_path).resolve(),
+                "boxes": boxes,
+                "raw_ids": raw_ids,
+                "class_keys": class_keys,
+                "class_names": class_names,
+                "label_path": label_path.resolve(),
+            }
+        )
+        prompt_class_keys.update(class_keys)
 
-def prepare_prompt_tensors(prompt_set: dict, config: AppConfig) -> dict[str, object]:
-    selected_class_ids = [int(class_id) for class_id in prompt_set["selected_dataset_class_ids"]]
-    dataset_to_episode = {dataset_id: episode_id for episode_id, dataset_id in enumerate(selected_class_ids)}
+    if not prompt_records:
+        raise RuntimeError("No labeled prompt images found in the provided prompt input.")
+    if not prompt_class_keys:
+        raise RuntimeError("No prompt classes found in the provided prompt input.")
+
+    sorted_class_keys = sorted(prompt_class_keys)
+    key_to_episode = {class_key: episode_id for episode_id, class_key in enumerate(sorted_class_keys)}
+    key_to_name: dict[str, str] = {}
+    key_to_output_id: dict[str, int | str] = {}
+    for record in prompt_records:
+        for class_key, class_name, raw_id in zip(
+            record["class_keys"],
+            record["class_names"],
+            record["raw_ids"],
+        ):
+            key_to_name.setdefault(class_key, str(class_name))
+            key_to_output_id.setdefault(class_key, raw_id)
 
     prompt_images: list[torch.Tensor] = []
     prompt_boxes: list[torch.Tensor] = []
     prompt_dataset_class_ids: list[torch.Tensor] = []
     prompt_episode_class_ids: list[torch.Tensor] = []
-    for prompt in prompt_set["prompts"]:
-        image_path = Path(prompt["image_path"]).resolve()
-        image_tensor, _ = _load_letterboxed_image(image_path, config)
-        annotations = prompt.get("annotations", [])
-        boxes = torch.tensor(
-            [annotation["bbox_xyxy_norm"] for annotation in annotations],
-            dtype=torch.float32,
-        ).reshape(-1, 4)
-        labels = torch.tensor([int(annotation["class_id"]) for annotation in annotations], dtype=torch.long)
-        boxes = transform_boxes_for_letterbox(boxes, prompt["letterbox_meta"]) if annotations else boxes
+    prompt_label_paths: list[str] = []
+
+    for record in prompt_records:
+        image_path = record["image_path"]
+        boxes = record["boxes"]
+        class_keys = record["class_keys"]
+        image_tensor, image_meta = _load_letterboxed_image(image_path, config)
         prompt_images.append(image_tensor)
-        prompt_boxes.append(boxes)
-        prompt_dataset_class_ids.append(labels)
-        prompt_episode_class_ids.append(
-            torch.tensor([dataset_to_episode[int(label)] for label in labels.tolist()], dtype=torch.long)
+        prompt_boxes.append(transform_boxes_for_letterbox(boxes, image_meta))
+        local_class_ids = torch.tensor(
+            [key_to_episode[class_key] for class_key in class_keys],
+            dtype=torch.long,
         )
+        prompt_dataset_class_ids.append(local_class_ids)
+        prompt_episode_class_ids.append(
+            torch.tensor([key_to_episode[class_key] for class_key in class_keys], dtype=torch.long)
+        )
+        prompt_label_paths.append(str(record["label_path"]))
 
     return {
         "prompt_images": torch.stack(prompt_images, dim=0),
         "prompt_boxes": prompt_boxes,
         "prompt_dataset_class_ids": prompt_dataset_class_ids,
         "prompt_episode_class_ids": prompt_episode_class_ids,
-        "episode_dataset_class_ids": torch.tensor(selected_class_ids, dtype=torch.long),
+        "episode_dataset_class_ids": torch.arange(len(sorted_class_keys), dtype=torch.long),
+        "episode_class_output_ids": [key_to_output_id[class_key] for class_key in sorted_class_keys],
+        "episode_class_names": [key_to_name[class_key] for class_key in sorted_class_keys],
+        "prompt_image_paths": [str(record["image_path"]) for record in prompt_records],
+        "prompt_label_paths": prompt_label_paths,
     }
 
 
@@ -182,7 +345,11 @@ def build_inference_episode(
         query_all_boxes=torch.empty(0, 4, dtype=torch.float32),
         query_all_dataset_class_ids=torch.empty(0, dtype=torch.long),
         episode_dataset_class_ids=prompt_state["episode_dataset_class_ids"],
-        metadata={"query_image_path": str(query_image_path)},
+        metadata={
+            "query_image_path": str(query_image_path),
+            "episode_class_names": prompt_state.get("episode_class_names", []),
+            "episode_class_output_ids": prompt_state.get("episode_class_output_ids", []),
+        },
     )
     return episode, query_meta
 
@@ -201,6 +368,8 @@ def postprocess_episode_prediction(
     containment_area_ratio: float,
 ) -> list[dict]:
     detections: list[dict] = []
+    metadata_class_names = episode.metadata.get("episode_class_names", [])
+    metadata_output_ids = episode.metadata.get("episode_class_output_ids", [])
     for episode_class_id in range(episode.num_episode_classes):
         class_scores = prediction.scores[:, episode_class_id]
         if class_scores.numel() == 0:
@@ -224,8 +393,18 @@ def postprocess_episode_prediction(
         original_norm_boxes = inverse_transform_boxes_from_letterbox(class_boxes, query_meta)
         old_w = float(query_meta["old_w"])
         old_h = float(query_meta["old_h"])
-        dataset_class_id = int(episode.episode_dataset_class_ids[episode_class_id].item())
-        class_name = class_names[dataset_class_id] if 0 <= dataset_class_id < len(class_names) else str(dataset_class_id)
+        dataset_class_id: int | str = int(episode.episode_dataset_class_ids[episode_class_id].item())
+        if episode_class_id < len(metadata_output_ids):
+            dataset_class_id = metadata_output_ids[episode_class_id]
+        if episode_class_id < len(metadata_class_names):
+            class_name = str(metadata_class_names[episode_class_id])
+        else:
+            dataset_class_id_int = int(episode.episode_dataset_class_ids[episode_class_id].item())
+            class_name = (
+                class_names[dataset_class_id_int]
+                if 0 <= dataset_class_id_int < len(class_names)
+                else str(dataset_class_id)
+            )
         for box_norm, score in zip(original_norm_boxes.tolist(), class_scores.tolist()):
             x1, y1, x2, y2 = box_norm
             detections.append(
@@ -246,9 +425,10 @@ def postprocess_episode_prediction(
     return detections
 
 
-def _color_for_class(class_id: int) -> tuple[int, int, int]:
+def _color_for_class(class_id: int | str) -> tuple[int, int, int]:
     # Deterministic, reasonably separated colors.
-    base = (37 * (class_id + 3)) % 255
+    class_key = str(class_id)
+    base = sum((index + 1) * ord(char) for index, char in enumerate(class_key)) % 255
     return (
         int((base * 3 + 67) % 255),
         int((base * 5 + 127) % 255),
@@ -273,7 +453,7 @@ def render_detection_visualization(
 
     for detection in detections:
         x1, y1, x2, y2 = detection["bbox_xyxy_abs"]
-        color = _color_for_class(int(detection["class_id"]))
+        color = _color_for_class(detection["class_id"])
         draw.rectangle((x1, y1, x2, y2), outline=color, width=line_width)
         label = f'{detection["class_name"]} {detection["score"]:.3f}'
         left, top, right, bottom = draw.textbbox((0, 0), label, font=font)

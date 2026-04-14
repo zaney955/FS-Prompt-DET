@@ -11,9 +11,8 @@ from fs_prompt_det.checkpointing import load_checkpoint
 from fs_prompt_det.config import load_app_config
 from fs_prompt_det.inference import (
     build_inference_episode,
-    load_prompt_set,
+    build_prompt_tensors_from_sources,
     postprocess_episode_prediction,
-    prepare_prompt_tensors,
     render_detection_visualization,
     resolve_image_paths,
 )
@@ -22,9 +21,20 @@ from fs_prompt_det.utils import move_to_device
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Batch prompt detection for images using a prompt set JSON file.")
+    parser = argparse.ArgumentParser(description="Batch prompt detection for images using prompt images and labels.")
     parser.add_argument("--input", type=str, required=True, help="Image txt file or image directory.")
-    parser.add_argument("--prompt-set", type=str, required=True, help="Prompt set JSON file.")
+    parser.add_argument(
+        "--prompt-input",
+        type=str,
+        required=True,
+        help="Prompt image directory, single image path, or txt file with one image path per line.",
+    )
+    parser.add_argument(
+        "--prompt-labels-dir",
+        type=str,
+        required=True,
+        help="Prompt label directory. Supports YOLO txt and VOC xml labels matched by image stem.",
+    )
     parser.add_argument("--config", type=str, required=True, help="Training config TOML used to build the model.")
     parser.add_argument("--weights", type=str, required=True, help="Checkpoint path, e.g. best.pt.")
     parser.add_argument("--output", type=str, required=True, help="Output JSONL file.")
@@ -53,8 +63,7 @@ def main() -> None:
     config = load_app_config(args.config)
     device = _get_device(args.device, config.train.device)
     image_paths = resolve_image_paths(args.input)
-    prompt_set = load_prompt_set(args.prompt_set)
-    prompt_state = prepare_prompt_tensors(prompt_set, config)
+    prompt_state = build_prompt_tensors_from_sources(args.prompt_input, args.prompt_labels_dir, config)
 
     model = PromptConditionedDetector(config.model).to(device)
     load_checkpoint(args.weights, model, map_location=device)
@@ -98,7 +107,12 @@ def main() -> None:
                 )
                 record = {
                     "image_path": str(Path(image_path).resolve()),
-                    "prompt_set": str(Path(args.prompt_set).resolve()),
+                    "prompt_input": str(Path(args.prompt_input).resolve()),
+                    "prompt_labels_dir": str(Path(args.prompt_labels_dir).resolve()),
+                    "prompt_image_paths": prompt_state.get("prompt_image_paths", []),
+                    "prompt_label_paths": prompt_state.get("prompt_label_paths", []),
+                    "prompt_class_ids": prompt_state.get("episode_class_output_ids", []),
+                    "prompt_class_names": prompt_state.get("episode_class_names", []),
                     "num_detections": len(detections),
                     "detections": detections,
                 }
@@ -110,12 +124,13 @@ def main() -> None:
                         image_path=image_path,
                         detections=detections,
                         output_path=vis_path,
-                        title=f"{Path(args.prompt_set).stem} | det={len(detections)}",
+                        title=f"{Path(args.prompt_input).stem} | cls={len(prompt_state['episode_dataset_class_ids'])} | det={len(detections)}",
                         line_width=3,
                     )
 
     print(
-        f"saved detections for {len(image_paths)} images to {output_path} using prompt set {args.prompt_set}",
+        f"saved detections for {len(image_paths)} images to {output_path} "
+        f"using {len(prompt_state['prompt_image_paths'])} prompt images from {args.prompt_input}",
         flush=True,
     )
 
