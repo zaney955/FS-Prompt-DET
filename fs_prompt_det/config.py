@@ -40,8 +40,6 @@ class ModelConfig:
     rpn_bg_iou_thresh: float = 0.3
     rpn_batch_size_per_image: int = 256
     rpn_positive_fraction: float = 0.5
-    roi_batch_size_per_image: int = 256
-    roi_positive_fraction: float = 0.25
     matcher_num_heads: int = 8
     inference_bg_margin: float = 0.1
     inference_class_margin: float = 0.05

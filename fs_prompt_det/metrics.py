@@ -59,6 +59,69 @@ def _match_at_threshold(pred_boxes: torch.Tensor, gt_boxes: torch.Tensor, iou_th
     return tp, fp
 
 
+def postprocess_class_predictions(
+    pred_boxes: torch.Tensor,
+    pred_scores: torch.Tensor,
+    nms_iou_threshold: float,
+    topk_per_class: int,
+    rerank_iou_threshold: float = 0.6,
+    rerank_iou_weight: float = 0.15,
+    containment_threshold: float = 0.85,
+    containment_area_ratio: float = 0.6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if pred_scores.numel() == 0:
+        return pred_boxes, pred_scores
+    if pred_scores.numel() > 1 and rerank_iou_weight > 0.0:
+        reranked = pred_scores.clone()
+        sorted_idx = torch.argsort(pred_scores, descending=True)
+        sorted_boxes = pred_boxes[sorted_idx]
+        sorted_scores = pred_scores[sorted_idx]
+        max_overlap = pred_scores.new_zeros(pred_scores.size(0))
+        for idx in range(1, sorted_boxes.size(0)):
+            higher_boxes = sorted_boxes[:idx]
+            overlaps = box_iou(sorted_boxes[idx : idx + 1], higher_boxes).squeeze(0)
+            if overlaps.numel() == 0:
+                continue
+            strong_overlap = overlaps[overlaps >= rerank_iou_threshold]
+            if strong_overlap.numel() > 0:
+                max_overlap[idx] = strong_overlap.max()
+        reranked[sorted_idx] = sorted_scores * torch.exp(-rerank_iou_weight * max_overlap)
+        pred_scores = reranked
+    pre_topk = min(max(topk_per_class * 4, topk_per_class), pred_scores.numel())
+    topk_idx = torch.argsort(pred_scores, descending=True)[:pre_topk]
+    pred_boxes = pred_boxes[topk_idx]
+    pred_scores = pred_scores[topk_idx]
+    keep = nms(pred_boxes, pred_scores, nms_iou_threshold)
+    if topk_per_class > 0:
+        keep = keep[: topk_per_class]
+    pred_boxes = pred_boxes[keep]
+    pred_scores = pred_scores[keep]
+    if pred_scores.numel() <= 1:
+        return pred_boxes, pred_scores
+
+    kept_boxes: list[torch.Tensor] = []
+    kept_scores: list[torch.Tensor] = []
+    for box, score in zip(pred_boxes, pred_scores):
+        if kept_boxes:
+            kept_stack = torch.stack(kept_boxes, dim=0)
+            containments, area_ratios = _pairwise_containment(box, kept_stack)
+            suppress = bool(
+                ((containments >= containment_threshold) & (area_ratios <= containment_area_ratio)).any().item()
+            )
+            if suppress:
+                continue
+        kept_boxes.append(box)
+        kept_scores.append(score)
+    if not kept_boxes:
+        return pred_boxes[:0], pred_scores[:0]
+    pred_boxes = torch.stack(kept_boxes, dim=0)
+    pred_scores = torch.stack(kept_scores, dim=0)
+    if topk_per_class > 0 and pred_scores.numel() > topk_per_class:
+        pred_boxes = pred_boxes[: topk_per_class]
+        pred_scores = pred_scores[: topk_per_class]
+    return pred_boxes, pred_scores
+
+
 class EpisodeEvaluator:
     def __init__(
         self,
@@ -95,76 +158,6 @@ class EpisodeEvaluator:
         self.best_iou_top20_sum = 0.0
         self.positive_class_count = 0
 
-    def _rerank_scores(self, pred_boxes: torch.Tensor, pred_scores: torch.Tensor) -> torch.Tensor:
-        if pred_scores.numel() <= 1 or self.rerank_iou_weight <= 0.0:
-            return pred_scores
-        reranked = pred_scores.clone()
-        sorted_idx = torch.argsort(pred_scores, descending=True)
-        sorted_boxes = pred_boxes[sorted_idx]
-        sorted_scores = pred_scores[sorted_idx]
-        max_overlap = pred_scores.new_zeros(pred_scores.size(0))
-        for idx in range(1, sorted_boxes.size(0)):
-            higher_boxes = sorted_boxes[:idx]
-            overlaps = box_iou(sorted_boxes[idx : idx + 1], higher_boxes).squeeze(0)
-            if overlaps.numel() == 0:
-                continue
-            strong_overlap = overlaps[overlaps >= self.rerank_iou_threshold]
-            if strong_overlap.numel() > 0:
-                max_overlap[idx] = strong_overlap.max()
-        penalized = sorted_scores * torch.exp(-self.rerank_iou_weight * max_overlap)
-        reranked[sorted_idx] = penalized
-        return reranked
-
-    def _apply_containment_suppression(
-        self,
-        pred_boxes: torch.Tensor,
-        pred_scores: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if pred_scores.numel() <= 1:
-            return pred_boxes, pred_scores
-        order = torch.argsort(pred_scores, descending=True)
-        pred_boxes = pred_boxes[order]
-        pred_scores = pred_scores[order]
-        kept_boxes: list[torch.Tensor] = []
-        kept_scores: list[torch.Tensor] = []
-        for box, score in zip(pred_boxes, pred_scores):
-            if kept_boxes:
-                kept_stack = torch.stack(kept_boxes, dim=0)
-                containments, area_ratios = _pairwise_containment(box, kept_stack)
-                suppress = bool(
-                    ((containments >= self.containment_threshold) & (area_ratios <= self.containment_area_ratio)).any().item()
-                )
-                if suppress:
-                    continue
-            kept_boxes.append(box)
-            kept_scores.append(score)
-        if not kept_boxes:
-            return pred_boxes[:0], pred_scores[:0]
-        return torch.stack(kept_boxes, dim=0), torch.stack(kept_scores, dim=0)
-
-    def _postprocess_class_predictions(
-        self,
-        pred_boxes: torch.Tensor,
-        pred_scores: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if pred_scores.numel() == 0:
-            return pred_boxes, pred_scores
-        pred_scores = self._rerank_scores(pred_boxes, pred_scores)
-        pre_topk = min(max(self.topk_per_class * 4, self.topk_per_class), pred_scores.numel())
-        topk_idx = torch.argsort(pred_scores, descending=True)[:pre_topk]
-        pred_boxes = pred_boxes[topk_idx]
-        pred_scores = pred_scores[topk_idx]
-        keep = nms(pred_boxes, pred_scores, self.nms_iou_threshold)
-        if self.topk_per_class > 0:
-            keep = keep[: self.topk_per_class]
-        pred_boxes = pred_boxes[keep]
-        pred_scores = pred_scores[keep]
-        pred_boxes, pred_scores = self._apply_containment_suppression(pred_boxes, pred_scores)
-        if self.topk_per_class > 0 and pred_scores.numel() > self.topk_per_class:
-            pred_boxes = pred_boxes[: self.topk_per_class]
-            pred_scores = pred_scores[: self.topk_per_class]
-        return pred_boxes, pred_scores
-
     def update(self, predictions: list[EpisodePrediction], episodes: list[EpisodeSample]) -> None:
         for prediction, episode in zip(predictions, episodes):
             for class_id in range(episode.num_episode_classes):
@@ -172,7 +165,16 @@ class EpisodeEvaluator:
                 gt_boxes = episode.query_boxes[gt_mask]
                 all_pred_scores = prediction.scores[:, class_id]
                 all_pred_boxes = prediction.pred_boxes_xyxy
-                pred_boxes, pred_scores = self._postprocess_class_predictions(all_pred_boxes, all_pred_scores)
+                pred_boxes, pred_scores = postprocess_class_predictions(
+                    all_pred_boxes,
+                    all_pred_scores,
+                    nms_iou_threshold=self.nms_iou_threshold,
+                    topk_per_class=self.topk_per_class,
+                    rerank_iou_threshold=self.rerank_iou_threshold,
+                    rerank_iou_weight=self.rerank_iou_weight,
+                    containment_threshold=self.containment_threshold,
+                    containment_area_ratio=self.containment_area_ratio,
+                )
                 if all_pred_scores.numel() > 0:
                     self.max_score_sum += float(all_pred_scores.max().item())
                     self.scored_class_count += 1
@@ -277,11 +279,3 @@ class EpisodeEvaluator:
             "avg_max_score": self.max_score_sum / max(self.scored_class_count, 1),
             "avg_best_iou_top20": self.best_iou_top20_sum / max(self.positive_class_count, 1),
         }
-
-
-def compute_interference_drop(clean_metrics: dict[str, float], distracted_metrics: dict[str, float], key: str = "ap50") -> float:
-    return clean_metrics[key] - distracted_metrics[key]
-
-
-def compute_same_class_multi_prompt_gain(single_metrics: dict[str, float], multi_metrics: dict[str, float], key: str = "ap50") -> float:
-    return multi_metrics[key] - single_metrics[key]

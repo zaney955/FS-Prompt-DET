@@ -14,6 +14,7 @@ from fs_prompt_det.resize_cache import (
     load_cache_meta,
     transform_boxes_for_letterbox,
 )
+from fs_prompt_det.metrics import postprocess_class_predictions
 from fs_prompt_det.structures import EpisodePrediction, EpisodeSample
 
 Image.MAX_IMAGE_PIXELS = None
@@ -194,24 +195,27 @@ def postprocess_episode_prediction(
     score_threshold: float,
     nms_iou_threshold: float,
     topk_per_class: int,
+    rerank_iou_threshold: float,
+    rerank_iou_weight: float,
+    containment_threshold: float,
+    containment_area_ratio: float,
 ) -> list[dict]:
-    from torchvision.ops import nms
-
     detections: list[dict] = []
     for episode_class_id in range(episode.num_episode_classes):
         class_scores = prediction.scores[:, episode_class_id]
         if class_scores.numel() == 0:
             continue
         class_boxes = prediction.pred_boxes_xyxy
-        pre_topk = min(max(topk_per_class * 4, topk_per_class), class_scores.numel()) if topk_per_class > 0 else class_scores.numel()
-        order = torch.argsort(class_scores, descending=True)[:pre_topk]
-        class_boxes = class_boxes[order]
-        class_scores = class_scores[order]
-        keep = nms(class_boxes, class_scores, nms_iou_threshold)
-        if topk_per_class > 0:
-            keep = keep[:topk_per_class]
-        class_boxes = class_boxes[keep]
-        class_scores = class_scores[keep]
+        class_boxes, class_scores = postprocess_class_predictions(
+            class_boxes,
+            class_scores,
+            nms_iou_threshold=nms_iou_threshold,
+            topk_per_class=topk_per_class,
+            rerank_iou_threshold=rerank_iou_threshold,
+            rerank_iou_weight=rerank_iou_weight,
+            containment_threshold=containment_threshold,
+            containment_area_ratio=containment_area_ratio,
+        )
         keep = class_scores >= score_threshold
         class_boxes = class_boxes[keep]
         class_scores = class_scores[keep]

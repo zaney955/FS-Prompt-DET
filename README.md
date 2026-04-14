@@ -10,6 +10,7 @@ Research prototype for pure-visual prompt-conditioned object detection with epis
 - Pretrained ResNet multi-scale backbone.
 - `torchvision` RPN for class-agnostic proposal generation.
 - Prompt-conditioned ROI head with cross-attention over prompt memory.
+- Precision-oriented reranking, fragment suppression, threshold sweep, and multiple best checkpoints.
 - Multi-GPU DDP, AMP, checkpointing, and episodic evaluation.
 
 ## Quick start
@@ -50,7 +51,7 @@ conda run -n yolov11 python prompt_detect.py \
   --input /path/to/val.txt \
   --prompt-set ./prompt_sets/prompt_set_0000.json \
   --config configs/Shanghai4C.toml \
-  --weights ./outputs/Shanghai4C/exp11/best.pt \
+  --weights ./outputs/Shanghai4C/exp13/best_precision.pt \
   --output ./outputs/prompt_detect/results.jsonl \
   --vis-dir ./outputs/prompt_detect/vis \
   --batch-size 1 \
@@ -61,5 +62,6 @@ conda run -n yolov11 python prompt_detect.py \
 
 - The current baseline is a two-stage prompt-conditioned detector, not the earlier dense one-stage prototype.
 - Region proposals are class-agnostic; prompt classes are injected only at the ROI classification stage.
+- Training saves `last.pt`, `best.pt`, `best_f1.pt`, and `best_precision.pt`.
 - In multi-GPU mode, `batch_size` is per process / per GPU.
 - When `dataset.resize_cache_enabled = true`, the main process prewarms letterboxed image cache under `resize_cache_dir/imgsz_<image_size>/...` before dataset construction.

@@ -33,6 +33,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--score-threshold", type=float, default=-1.0, help="Override score threshold.")
     parser.add_argument("--nms-iou-threshold", type=float, default=-1.0, help="Override NMS IoU threshold.")
     parser.add_argument("--topk-per-class", type=int, default=-1, help="Override post-NMS top-k per class.")
+    parser.add_argument("--rerank-iou-threshold", type=float, default=-1.0, help="Override rerank IoU threshold.")
+    parser.add_argument("--rerank-iou-weight", type=float, default=-1.0, help="Override rerank penalty weight.")
+    parser.add_argument("--containment-threshold", type=float, default=-1.0, help="Override containment suppression threshold.")
+    parser.add_argument("--containment-area-ratio", type=float, default=-1.0, help="Override containment area ratio.")
     parser.add_argument("--vis-dir", type=str, default="", help="Optional directory to save visualization images.")
     parser.add_argument("--vis-line-width", type=int, default=3, help="Bounding box line width for visualization.")
     parser.add_argument("--amp", action="store_true", help="Enable autocast during inference on CUDA.")
@@ -69,6 +73,20 @@ def main() -> None:
         args.nms_iou_threshold if args.nms_iou_threshold >= 0.0 else config.train.eval_nms_iou_threshold
     )
     topk_per_class = args.topk_per_class if args.topk_per_class >= 0 else config.train.eval_topk_per_class
+    rerank_iou_threshold = (
+        args.rerank_iou_threshold if args.rerank_iou_threshold >= 0.0 else config.train.eval_rerank_iou_threshold
+    )
+    rerank_iou_weight = (
+        args.rerank_iou_weight if args.rerank_iou_weight >= 0.0 else config.train.eval_rerank_iou_weight
+    )
+    containment_threshold = (
+        args.containment_threshold if args.containment_threshold >= 0.0 else config.train.eval_containment_threshold
+    )
+    containment_area_ratio = (
+        args.containment_area_ratio
+        if args.containment_area_ratio >= 0.0
+        else config.train.eval_containment_area_ratio
+    )
     vis_dir = Path(args.vis_dir) if args.vis_dir else None
     if vis_dir is not None:
         vis_dir.mkdir(parents=True, exist_ok=True)
@@ -100,6 +118,10 @@ def main() -> None:
                     score_threshold=score_threshold,
                     nms_iou_threshold=nms_iou_threshold,
                     topk_per_class=topk_per_class,
+                    rerank_iou_threshold=rerank_iou_threshold,
+                    rerank_iou_weight=rerank_iou_weight,
+                    containment_threshold=containment_threshold,
+                    containment_area_ratio=containment_area_ratio,
                 )
                 record = {
                     "image_path": str(Path(image_path).resolve()),
