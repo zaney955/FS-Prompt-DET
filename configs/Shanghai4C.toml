@@ -82,6 +82,8 @@ rpn_positive_fraction = 0.5
 roi_batch_size_per_image = 256
 roi_positive_fraction = 0.25
 matcher_num_heads = 8
+inference_bg_margin = 0.1
+inference_class_margin = 0.05
 
 [train]
 epochs = 100
@@ -99,7 +101,7 @@ ddp_find_unused_parameters = true
 eval_score_threshold = 0.05
 eval_nms_iou_threshold = 0.5
 eval_topk_per_class = 100
-output_dir = "./outputs/Shanghai4C/exp11"
+output_dir = "./outputs/Shanghai4C/exp12"
 resume = ""
 auto_resume = false
 log_interval = 2
@@ -115,3 +117,9 @@ roi_fg_iou_thresh = 0.5
 roi_bg_iou_thresh = 0.4
 roi_batch_size_per_image = 256
 roi_positive_fraction = 0.25
+hard_negative_iou_thresh = 0.5
+hard_negative_ratio = 0.75
+bg_margin = 0.5
+class_margin = 0.25
+bg_margin_weight = 0.5
+class_margin_weight = 0.5

@@ -43,6 +43,8 @@ class ModelConfig:
     roi_batch_size_per_image: int = 256
     roi_positive_fraction: float = 0.25
     matcher_num_heads: int = 8
+    inference_bg_margin: float = 0.1
+    inference_class_margin: float = 0.05
 
 
 @dataclass(slots=True)
@@ -80,6 +82,12 @@ class LossConfig:
     roi_bg_iou_thresh: float = 0.4
     roi_batch_size_per_image: int = 256
     roi_positive_fraction: float = 0.25
+    hard_negative_iou_thresh: float = 0.5
+    hard_negative_ratio: float = 0.75
+    bg_margin: float = 0.5
+    class_margin: float = 0.25
+    bg_margin_weight: float = 0.5
+    class_margin_weight: float = 0.5
 
 
 @dataclass(slots=True)

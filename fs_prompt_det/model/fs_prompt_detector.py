@@ -86,6 +86,8 @@ class PromptSetEncoder(nn.Module):
 class PromptConditionalROIHead(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
+        self.inference_bg_margin = config.inference_bg_margin
+        self.inference_class_margin = config.inference_class_margin
         self.query_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
         self.prompt_global_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
         self.prompt_token_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
@@ -151,7 +153,18 @@ class PromptConditionalROIHead(nn.Module):
         prompt_logits = torch.stack(prompt_logits_per_class, dim=-1)
         background_logit = self.background_head(query_features)
         classification_logits = torch.cat((background_logit, prompt_logits), dim=-1)
-        scores = classification_logits.softmax(dim=-1)[:, 1:]
+        class_probabilities = classification_logits.softmax(dim=-1)
+        prompt_scores = class_probabilities[:, 1:]
+        background_logit_expanded = background_logit.expand_as(prompt_logits)
+        bg_margin_mask = (prompt_logits - background_logit_expanded) >= self.inference_bg_margin
+        if prompt_logits.size(-1) > 1:
+            other_prompt_logits = prompt_logits.unsqueeze(1).expand(-1, prompt_logits.size(-1), -1)
+            diagonal_mask = torch.eye(prompt_logits.size(-1), device=prompt_logits.device, dtype=torch.bool).unsqueeze(0)
+            competing_prompt_logits = other_prompt_logits.masked_fill(diagonal_mask, float("-inf")).amax(dim=-1)
+            class_margin_mask = (prompt_logits - competing_prompt_logits) >= self.inference_class_margin
+        else:
+            class_margin_mask = torch.ones_like(prompt_logits, dtype=torch.bool)
+        scores = prompt_scores * bg_margin_mask.float() * class_margin_mask.float()
         box_deltas = self.box_regressor(query_features)
         return classification_logits, box_deltas, scores
 
