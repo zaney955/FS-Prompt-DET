@@ -23,23 +23,9 @@ class ModelConfig:
     image_size: int = 224
     hidden_dim: int = 256
     backbone_name: str = "resnet50"
-    backbone_pretrained: bool = True
     backbone_trainable_stages: int = 2
-    num_feature_levels: int = 3
     roi_size: int = 7
     max_prompt_tokens: int = 64
-    dropout: float = 0.1
-    rpn_anchor_sizes: list[int] = field(default_factory=lambda: [32, 64, 128])
-    rpn_anchor_aspect_ratios: list[float] = field(default_factory=lambda: [0.5, 1.0, 2.0])
-    rpn_pre_nms_top_n_train: int = 1000
-    rpn_pre_nms_top_n_test: int = 1000
-    rpn_post_nms_top_n_train: int = 300
-    rpn_post_nms_top_n_test: int = 300
-    rpn_nms_thresh: float = 0.7
-    rpn_fg_iou_thresh: float = 0.7
-    rpn_bg_iou_thresh: float = 0.3
-    rpn_batch_size_per_image: int = 256
-    rpn_positive_fraction: float = 0.5
     matcher_num_heads: int = 8
     inference_bg_margin: float = 0.1
     inference_class_margin: float = 0.05
@@ -57,21 +43,23 @@ class TrainConfig:
     device: str = "cuda"
     gpu_ids: str = ""
     amp_enabled: bool = True
-    amp_dtype: str = "float16"
-    ddp_find_unused_parameters: bool = True
-    eval_score_threshold: float = 0.01
-    eval_threshold_sweep: list[float] = field(default_factory=lambda: [0.05, 0.08, 0.1, 0.12, 0.15])
-    eval_nms_iou_threshold: float = 0.5
-    eval_topk_per_class: int = 300
-    eval_rerank_iou_threshold: float = 0.6
-    eval_rerank_iou_weight: float = 0.15
-    eval_containment_threshold: float = 0.85
-    eval_containment_area_ratio: float = 0.6
     output_dir: str = "./outputs/default"
     resume: str = ""
     auto_resume: bool = True
     log_interval: int = 10
     num_workers: int = 0
+
+
+@dataclass(slots=True)
+class PostprocessConfig:
+    score_threshold: float = 0.05
+    threshold_sweep: list[float] = field(default_factory=lambda: [0.05, 0.08, 0.1, 0.12, 0.15])
+    nms_iou_threshold: float = 0.5
+    topk_per_class: int = 100
+    rerank_iou_threshold: float = 0.6
+    rerank_iou_weight: float = 0.15
+    containment_threshold: float = 0.85
+    containment_area_ratio: float = 0.6
 
 
 @dataclass(slots=True)
@@ -102,8 +90,6 @@ class DatasetConfig:
     resize_cache_dir: str = "./cache"
     resize_cache_num_workers: int = 4
     class_names: list[str] = field(default_factory=list)
-    train_length: int = 0
-    val_length: int = 0
 
 
 @dataclass(slots=True)
@@ -112,6 +98,7 @@ class AppConfig:
     episode: EpisodeSamplingConfig
     model: ModelConfig
     train: TrainConfig
+    postprocess: PostprocessConfig
     loss: LossConfig
 
 
@@ -127,7 +114,8 @@ def load_app_config(path: str | Path) -> AppConfig:
     episode = _build_dataclass(EpisodeSamplingConfig, raw.get("episode", {}))
     model = _build_dataclass(ModelConfig, raw.get("model", {}))
     train = _build_dataclass(TrainConfig, raw.get("train", {}))
+    postprocess = _build_dataclass(PostprocessConfig, raw.get("postprocess", {}))
     loss = _build_dataclass(LossConfig, raw.get("loss", {}))
     if model.image_size != episode.image_size:
         model.image_size = episode.image_size
-    return AppConfig(dataset=dataset, episode=episode, model=model, train=train, loss=loss)
+    return AppConfig(dataset=dataset, episode=episode, model=model, train=train, postprocess=postprocess, loss=loss)

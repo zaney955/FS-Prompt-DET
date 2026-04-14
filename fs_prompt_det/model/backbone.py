@@ -38,7 +38,7 @@ class ResNetBackbone(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
         self.hidden_dim = config.hidden_dim
-        backbone = _load_resnet(config.backbone_name, config.backbone_pretrained)
+        backbone = _load_resnet(config.backbone_name, pretrained=True)
         self.stem = nn.Sequential(
             backbone.conv1,
             backbone.bn1,
@@ -49,7 +49,7 @@ class ResNetBackbone(nn.Module):
         self.layer2 = backbone.layer2
         self.layer3 = backbone.layer3
         self.layer4 = backbone.layer4
-        self.out_layers = ["layer2", "layer3", "layer4"][: config.num_feature_levels]
+        self.out_layers = ["layer2", "layer3", "layer4"]
         is_small = config.backbone_name in {"resnet18", "resnet34"}
         in_channels = {
             "layer2": self.layer2[-1].conv2.out_channels if is_small else self.layer2[-1].conv3.out_channels,

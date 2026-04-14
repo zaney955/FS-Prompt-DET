@@ -35,14 +35,15 @@ class PromptSetEncoder(nn.Module):
         self.image_size = config.image_size
         self.hidden_dim = config.hidden_dim
         self.max_prompt_tokens = config.max_prompt_tokens
+        dropout = 0.1
         self.token_proj = nn.Sequential(
             nn.LayerNorm(config.hidden_dim),
             nn.Linear(config.hidden_dim, config.hidden_dim),
             nn.GELU(),
+            nn.Dropout(dropout),
             nn.Linear(config.hidden_dim, config.hidden_dim),
         )
         self.instance_score = nn.Linear(config.hidden_dim, 1)
-        self.token_score = nn.Linear(config.hidden_dim, 1)
 
     def forward(
         self,
@@ -65,7 +66,7 @@ class PromptSetEncoder(nn.Module):
             fused_global = (weights.unsqueeze(-1) * class_embeddings).sum(dim=0)
             flattened_tokens = (class_instance_tokens * weights[:, None, None]).reshape(-1, self.hidden_dim)
             if flattened_tokens.size(0) > self.max_prompt_tokens:
-                token_scores = self.token_score(flattened_tokens).squeeze(-1)
+                token_scores = flattened_tokens.norm(dim=-1)
                 top_idx = token_scores.topk(self.max_prompt_tokens).indices
                 flattened_tokens = flattened_tokens[top_idx]
             class_globals.append(fused_global)
@@ -88,18 +89,20 @@ class PromptConditionalROIHead(nn.Module):
         super().__init__()
         self.inference_bg_margin = config.inference_bg_margin
         self.inference_class_margin = config.inference_class_margin
+        dropout = 0.1
         self.query_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
         self.prompt_global_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
         self.prompt_token_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
         self.cross_attn = nn.MultiheadAttention(
             config.hidden_dim,
             num_heads=config.matcher_num_heads,
-            dropout=config.dropout,
+            dropout=dropout,
             batch_first=True,
         )
         self.classifier = nn.Sequential(
             nn.Linear(config.hidden_dim * 5, config.hidden_dim),
             nn.GELU(),
+            nn.Dropout(dropout),
             nn.Linear(config.hidden_dim, 1),
         )
         self.background_head = nn.Sequential(
@@ -176,31 +179,31 @@ class PromptConditionedDetector(nn.Module):
         self.image_size = config.image_size
         self.backbone = build_backbone(config)
         self.roi_pool = MultiScaleRoIAlign(
-            featmap_names=[str(idx) for idx in range(config.num_feature_levels)],
+            featmap_names=["0", "1", "2"],
             output_size=config.roi_size,
             sampling_ratio=2,
         )
         self.roi_box_head = TwoMLPHead(config.hidden_dim * config.roi_size * config.roi_size, config.hidden_dim)
         self.prompt_encoder = PromptSetEncoder(config)
         self.roi_head = PromptConditionalROIHead(config)
-        anchor_sizes = tuple((size,) for size in config.rpn_anchor_sizes[: config.num_feature_levels])
-        aspect_ratios = tuple(tuple(config.rpn_anchor_aspect_ratios) for _ in range(len(anchor_sizes)))
+        anchor_sizes = ((32,), (64,), (128,))
+        aspect_ratios = ((0.5, 1.0, 2.0),) * len(anchor_sizes)
         self.anchor_generator = AnchorGenerator(sizes=anchor_sizes, aspect_ratios=aspect_ratios)
         anchors_per_location = self.anchor_generator.num_anchors_per_location()[0]
         self.rpn_head = RPNHead(config.hidden_dim, anchors_per_location)
         self.rpn = RegionProposalNetwork(
             self.anchor_generator,
             self.rpn_head,
-            fg_iou_thresh=config.rpn_fg_iou_thresh,
-            bg_iou_thresh=config.rpn_bg_iou_thresh,
-            batch_size_per_image=config.rpn_batch_size_per_image,
-            positive_fraction=config.rpn_positive_fraction,
-            pre_nms_top_n={"training": config.rpn_pre_nms_top_n_train, "testing": config.rpn_pre_nms_top_n_test},
+            fg_iou_thresh=0.7,
+            bg_iou_thresh=0.3,
+            batch_size_per_image=256,
+            positive_fraction=0.5,
+            pre_nms_top_n={"training": 1000, "testing": 1000},
             post_nms_top_n={
-                "training": config.rpn_post_nms_top_n_train,
-                "testing": config.rpn_post_nms_top_n_test,
+                "training": 300,
+                "testing": 300,
             },
-            nms_thresh=config.rpn_nms_thresh,
+            nms_thresh=0.7,
         )
         self.box_coder = BoxCoder(weights=(10.0, 10.0, 5.0, 5.0))
 

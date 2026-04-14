@@ -42,7 +42,7 @@ def build_datasets(config: AppConfig):
         labels_dir=config.dataset.labels_dir,
         config=config.episode,
         dataset_config=config.dataset,
-        length=config.dataset.train_length or max(config.train.steps_per_epoch * config.train.batch_size, 128),
+        length=max(config.train.steps_per_epoch * config.train.batch_size, 128),
         class_names=config.dataset.class_names,
     )
     eval_dataset = YoloTxtEpisodeDataset(
@@ -50,7 +50,7 @@ def build_datasets(config: AppConfig):
         labels_dir=config.dataset.labels_dir,
         config=config.episode,
         dataset_config=config.dataset,
-        length=config.dataset.val_length or max(config.train.eval_steps * config.train.batch_size, 64),
+        length=max(config.train.eval_steps * config.train.batch_size, 64),
         class_names=config.dataset.class_names,
     )
     return train_dataset, eval_dataset
@@ -101,6 +101,36 @@ def _compute_best_f1_score(metrics: dict[str, float]) -> float:
 
 def _compute_best_precision_score(metrics: dict[str, float]) -> float:
     return float(metrics.get("best_precision_sweep", metrics.get("precision50", 0.0)))
+
+
+def _summarize_history_record(
+    epoch: int,
+    train_metrics: dict[str, float],
+    eval_metrics: dict[str, float],
+    best_score: float,
+    best_f1_score: float,
+    best_precision_score: float,
+) -> dict[str, object]:
+    return {
+        "epoch": epoch,
+        "train_loss": float(train_metrics.get("loss", 0.0)),
+        "map_score": best_score,
+        "best_f1_score": best_f1_score,
+        "best_precision_score": best_precision_score,
+        "eval": {
+            "ap50": float(eval_metrics.get("ap50", 0.0)),
+            "map50_95": float(eval_metrics.get("map50_95", 0.0)),
+            "precision50": float(eval_metrics.get("precision50", 0.0)),
+            "recall50": float(eval_metrics.get("recall50", 0.0)),
+            "f1_50": float(eval_metrics.get("f1_50", 0.0)),
+            "best_precision_sweep": float(eval_metrics.get("best_precision_sweep", 0.0)),
+            "best_precision_threshold": float(eval_metrics.get("best_precision_threshold", 0.0)),
+            "best_f1_sweep": float(eval_metrics.get("best_f1_sweep", 0.0)),
+            "best_f1_threshold": float(eval_metrics.get("best_f1_threshold", 0.0)),
+            "absent_class_fp_rate": float(eval_metrics.get("absent_class_fp_rate", 0.0)),
+            "avg_best_iou_top20": float(eval_metrics.get("avg_best_iou_top20", 0.0)),
+        },
+    }
 
 
 def main() -> None:
@@ -155,12 +185,12 @@ def main() -> None:
 
     if is_main_process():
         print(
-            f"[startup] building model backbone={config.model.backbone_name} pretrained={config.model.backbone_pretrained}",
+            f"[startup] building model backbone={config.model.backbone_name}",
             flush=True,
         )
     model = PromptConditionedDetector(config.model).to(device)
     if distributed_enabled():
-        ddp_kwargs = {"find_unused_parameters": config.train.ddp_find_unused_parameters}
+        ddp_kwargs = {"find_unused_parameters": False}
         if device.type == "cuda":
             ddp_kwargs.update({"device_ids": [local_rank], "output_device": local_rank})
         model = DistributedDataParallel(model, **ddp_kwargs)
@@ -216,7 +246,7 @@ def main() -> None:
                 grad_clip_norm=config.train.grad_clip_norm,
                 steps_per_epoch=config.train.steps_per_epoch,
                 amp_enabled=amp_enabled,
-                amp_dtype=config.train.amp_dtype,
+                amp_dtype="float16",
                 epoch=epoch,
                 log_interval=config.train.log_interval,
             )
@@ -232,15 +262,15 @@ def main() -> None:
                     device=device,
                     steps=config.train.eval_steps,
                     amp_enabled=amp_enabled,
-                    amp_dtype=config.train.amp_dtype,
-                    score_threshold=config.train.eval_score_threshold,
-                    threshold_sweep=config.train.eval_threshold_sweep,
-                    nms_iou_threshold=config.train.eval_nms_iou_threshold,
-                    topk_per_class=config.train.eval_topk_per_class,
-                    rerank_iou_threshold=config.train.eval_rerank_iou_threshold,
-                    rerank_iou_weight=config.train.eval_rerank_iou_weight,
-                    containment_threshold=config.train.eval_containment_threshold,
-                    containment_area_ratio=config.train.eval_containment_area_ratio,
+                    amp_dtype="float16",
+                    score_threshold=config.postprocess.score_threshold,
+                    threshold_sweep=config.postprocess.threshold_sweep,
+                    nms_iou_threshold=config.postprocess.nms_iou_threshold,
+                    topk_per_class=config.postprocess.topk_per_class,
+                    rerank_iou_threshold=config.postprocess.rerank_iou_threshold,
+                    rerank_iou_weight=config.postprocess.rerank_iou_weight,
+                    containment_threshold=config.postprocess.containment_threshold,
+                    containment_area_ratio=config.postprocess.containment_area_ratio,
                     epoch=epoch,
                     log_interval=config.train.log_interval,
                 )
@@ -317,17 +347,14 @@ def main() -> None:
                             "best_precision_score": best_precision_score,
                         },
                     )
-                record = {
-                    "epoch": epoch,
-                    "best_score": best_score,
-                    "current_score": score,
-                    "best_f1_score": best_f1_score,
-                    "current_f1_score": f1_score,
-                    "best_precision_score": best_precision_score,
-                    "current_precision_score": precision_score,
-                    "train": train_metrics,
-                    "eval": eval_metrics,
-                }
+                record = _summarize_history_record(
+                    epoch=epoch,
+                    train_metrics=train_metrics,
+                    eval_metrics=eval_metrics,
+                    best_score=best_score,
+                    best_f1_score=best_f1_score,
+                    best_precision_score=best_precision_score,
+                )
                 append_history(output_dir, record)
                 print(
                     f"epoch={epoch} train={train_metrics} eval={eval_metrics} score={score:.6f} best={best_score:.6f}",

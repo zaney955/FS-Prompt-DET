@@ -51,7 +51,7 @@ conda run -n yolov11 python prompt_detect.py \
   --input /path/to/val.txt \
   --prompt-set ./prompt_sets/prompt_set_0000.json \
   --config configs/Shanghai4C.toml \
-  --weights ./outputs/Shanghai4C/exp13/best_precision.pt \
+  --weights ./outputs/Shanghai4C/exp14/best_precision.pt \
   --output ./outputs/prompt_detect/results.jsonl \
   --vis-dir ./outputs/prompt_detect/vis \
   --batch-size 1 \
