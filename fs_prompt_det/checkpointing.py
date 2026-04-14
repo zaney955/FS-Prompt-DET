@@ -27,6 +27,7 @@ def save_checkpoint(
     best_score: float,
     best_metrics: dict[str, float],
     config_dict: dict[str, Any],
+    extra_state: dict[str, Any] | None = None,
 ) -> None:
     checkpoint = {
         "epoch": epoch,
@@ -37,6 +38,8 @@ def save_checkpoint(
         "best_metrics": best_metrics,
         "config": config_dict,
     }
+    if extra_state:
+        checkpoint.update(extra_state)
     torch.save(checkpoint, Path(path))
 
 

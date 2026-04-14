@@ -62,8 +62,13 @@ class TrainConfig:
     amp_dtype: str = "float16"
     ddp_find_unused_parameters: bool = True
     eval_score_threshold: float = 0.01
+    eval_threshold_sweep: list[float] = field(default_factory=lambda: [0.05, 0.08, 0.1, 0.12, 0.15])
     eval_nms_iou_threshold: float = 0.5
     eval_topk_per_class: int = 300
+    eval_rerank_iou_threshold: float = 0.6
+    eval_rerank_iou_weight: float = 0.15
+    eval_containment_threshold: float = 0.85
+    eval_containment_area_ratio: float = 0.6
     output_dir: str = "./outputs/default"
     resume: str = ""
     auto_resume: bool = True

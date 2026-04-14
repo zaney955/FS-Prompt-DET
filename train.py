@@ -95,6 +95,14 @@ def _compute_best_score(metrics: dict[str, float]) -> float:
     return 0.9 * metrics.get("map50_95", 0.0) + 0.1 * metrics.get("ap50", 0.0)
 
 
+def _compute_best_f1_score(metrics: dict[str, float]) -> float:
+    return float(metrics.get("best_f1_sweep", metrics.get("f1_50", 0.0)))
+
+
+def _compute_best_precision_score(metrics: dict[str, float]) -> float:
+    return float(metrics.get("best_precision_sweep", metrics.get("precision50", 0.0)))
+
+
 def main() -> None:
     args = parse_args()
     config = load_app_config(args.config)
@@ -167,6 +175,8 @@ def main() -> None:
     start_epoch = 0
     best_score = float("-inf")
     best_metrics: dict[str, float] = {}
+    best_f1_score = float("-inf")
+    best_precision_score = float("-inf")
     checkpoint_model = model.module if isinstance(model, DistributedDataParallel) else model
     resume_path = resolve_resume_path(output_dir, config.train.resume, config.train.auto_resume)
     if resume_path is not None:
@@ -180,6 +190,8 @@ def main() -> None:
         start_epoch = int(checkpoint.get("epoch", -1)) + 1
         best_score = float(checkpoint.get("best_score", float("-inf")))
         best_metrics = checkpoint.get("best_metrics", {})
+        best_f1_score = float(checkpoint.get("best_f1_score", float("-inf")))
+        best_precision_score = float(checkpoint.get("best_precision_score", float("-inf")))
 
     try:
         if is_main_process():
@@ -222,16 +234,29 @@ def main() -> None:
                     amp_enabled=amp_enabled,
                     amp_dtype=config.train.amp_dtype,
                     score_threshold=config.train.eval_score_threshold,
+                    threshold_sweep=config.train.eval_threshold_sweep,
                     nms_iou_threshold=config.train.eval_nms_iou_threshold,
                     topk_per_class=config.train.eval_topk_per_class,
+                    rerank_iou_threshold=config.train.eval_rerank_iou_threshold,
+                    rerank_iou_weight=config.train.eval_rerank_iou_weight,
+                    containment_threshold=config.train.eval_containment_threshold,
+                    containment_area_ratio=config.train.eval_containment_area_ratio,
                     epoch=epoch,
                     log_interval=config.train.log_interval,
                 )
                 score = _compute_best_score(eval_metrics)
+                f1_score = _compute_best_f1_score(eval_metrics)
+                precision_score = _compute_best_precision_score(eval_metrics)
                 improved = score >= best_score
+                improved_f1 = f1_score >= best_f1_score
+                improved_precision = precision_score >= best_precision_score
                 if improved:
                     best_score = score
                     best_metrics = dict(eval_metrics)
+                if improved_f1:
+                    best_f1_score = f1_score
+                if improved_precision:
+                    best_precision_score = precision_score
                 config_dict = dataclasses.asdict(config)
                 save_checkpoint(
                     output_dir / "last.pt",
@@ -242,6 +267,10 @@ def main() -> None:
                     best_score=best_score,
                     best_metrics=best_metrics,
                     config_dict=config_dict,
+                    extra_state={
+                        "best_f1_score": best_f1_score,
+                        "best_precision_score": best_precision_score,
+                    },
                 )
                 if improved:
                     save_checkpoint(
@@ -253,11 +282,49 @@ def main() -> None:
                         best_score=best_score,
                         best_metrics=best_metrics,
                         config_dict=config_dict,
+                        extra_state={
+                            "best_f1_score": best_f1_score,
+                            "best_precision_score": best_precision_score,
+                        },
+                    )
+                if improved_f1:
+                    save_checkpoint(
+                        output_dir / "best_f1.pt",
+                        eval_model,
+                        optimizer,
+                        scaler,
+                        epoch=epoch,
+                        best_score=best_f1_score,
+                        best_metrics=eval_metrics,
+                        config_dict=config_dict,
+                        extra_state={
+                            "best_f1_score": best_f1_score,
+                            "best_precision_score": best_precision_score,
+                        },
+                    )
+                if improved_precision:
+                    save_checkpoint(
+                        output_dir / "best_precision.pt",
+                        eval_model,
+                        optimizer,
+                        scaler,
+                        epoch=epoch,
+                        best_score=best_precision_score,
+                        best_metrics=eval_metrics,
+                        config_dict=config_dict,
+                        extra_state={
+                            "best_f1_score": best_f1_score,
+                            "best_precision_score": best_precision_score,
+                        },
                     )
                 record = {
                     "epoch": epoch,
                     "best_score": best_score,
                     "current_score": score,
+                    "best_f1_score": best_f1_score,
+                    "current_f1_score": f1_score,
+                    "best_precision_score": best_precision_score,
+                    "current_precision_score": precision_score,
                     "train": train_metrics,
                     "eval": eval_metrics,
                 }

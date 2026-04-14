@@ -97,16 +97,26 @@ def evaluate(
     amp_enabled: bool = False,
     amp_dtype: str = "float16",
     score_threshold: float = 0.01,
+    threshold_sweep: list[float] | None = None,
     nms_iou_threshold: float = 0.5,
     topk_per_class: int = 300,
+    rerank_iou_threshold: float = 0.6,
+    rerank_iou_weight: float = 0.15,
+    containment_threshold: float = 0.85,
+    containment_area_ratio: float = 0.6,
     epoch: int | None = None,
     log_interval: int = 10,
 ) -> dict[str, float]:
     model.eval()
     evaluator = EpisodeEvaluator(
         score_threshold=score_threshold,
+        threshold_sweep=threshold_sweep,
         nms_iou_threshold=nms_iou_threshold,
         topk_per_class=topk_per_class,
+        rerank_iou_threshold=rerank_iou_threshold,
+        rerank_iou_weight=rerank_iou_weight,
+        containment_threshold=containment_threshold,
+        containment_area_ratio=containment_area_ratio,
     )
     running = defaultdict(float)
     num_steps = 0
