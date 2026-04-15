@@ -105,8 +105,18 @@ class DatasetConfig:
 
 
 @dataclass(slots=True)
+class SplitConfig:
+    train_base_class_ids: list[int] = field(default_factory=list)
+    val_base_class_ids: list[int] = field(default_factory=list)
+    val_novel_class_ids: list[int] = field(default_factory=list)
+    eval_protocols: list[str] = field(default_factory=list)
+    primary_eval_protocol: str = ""
+
+
+@dataclass(slots=True)
 class AppConfig:
     dataset: DatasetConfig
+    split: SplitConfig
     episode: EpisodeSamplingConfig
     model: ModelConfig
     train: TrainConfig
@@ -119,11 +129,57 @@ def _build_dataclass(cls, values: dict[str, Any]):
     return cls(**{key: value for key, value in values.items() if key in cls.__dataclass_fields__})
 
 
+def _normalize_class_id_list(values: list[int], *, upper_bound: int) -> list[int]:
+    normalized: list[int] = []
+    seen: set[int] = set()
+    for value in values:
+        class_id = int(value)
+        if class_id < 0 or class_id >= upper_bound or class_id in seen:
+            continue
+        normalized.append(class_id)
+        seen.add(class_id)
+    return normalized
+
+
+def _normalize_split_config(split: SplitConfig, dataset: DatasetConfig) -> SplitConfig:
+    all_class_ids = list(range(len(dataset.class_names)))
+    upper_bound = len(all_class_ids)
+    train_base_class_ids = _normalize_class_id_list(split.train_base_class_ids, upper_bound=upper_bound) or all_class_ids
+    val_base_class_ids = _normalize_class_id_list(split.val_base_class_ids, upper_bound=upper_bound) or list(
+        train_base_class_ids
+    )
+    val_novel_class_ids = _normalize_class_id_list(split.val_novel_class_ids, upper_bound=upper_bound)
+    val_base_class_ids = [class_id for class_id in val_base_class_ids if class_id not in set(val_novel_class_ids)]
+
+    supported_protocols = {"base_only", "novel_only", "mixed"}
+    normalized_protocols = [protocol for protocol in split.eval_protocols if protocol in supported_protocols]
+    if not normalized_protocols:
+        normalized_protocols = ["base_only"]
+        if val_novel_class_ids:
+            normalized_protocols.extend(["novel_only", "mixed"])
+    if not val_novel_class_ids:
+        normalized_protocols = [protocol for protocol in normalized_protocols if protocol != "novel_only"]
+        normalized_protocols = [protocol for protocol in normalized_protocols if protocol != "mixed"] or ["base_only"]
+
+    primary_eval_protocol = split.primary_eval_protocol if split.primary_eval_protocol in normalized_protocols else ""
+    if not primary_eval_protocol:
+        primary_eval_protocol = "novel_only" if "novel_only" in normalized_protocols else normalized_protocols[0]
+
+    return SplitConfig(
+        train_base_class_ids=train_base_class_ids,
+        val_base_class_ids=val_base_class_ids,
+        val_novel_class_ids=val_novel_class_ids,
+        eval_protocols=normalized_protocols,
+        primary_eval_protocol=primary_eval_protocol,
+    )
+
+
 def load_app_config(path: str | Path) -> AppConfig:
     config_path = Path(path)
     with config_path.open("rb") as handle:
         raw = tomllib.load(handle)
     dataset = _build_dataclass(DatasetConfig, raw.get("dataset", {}))
+    split = _build_dataclass(SplitConfig, raw.get("split", {}))
     episode = _build_dataclass(EpisodeSamplingConfig, raw.get("episode", {}))
     model = _build_dataclass(ModelConfig, raw.get("model", {}))
     train = _build_dataclass(TrainConfig, raw.get("train", {}))
@@ -132,8 +188,10 @@ def load_app_config(path: str | Path) -> AppConfig:
     loss = _build_dataclass(LossConfig, raw.get("loss", {}))
     if model.image_size != episode.image_size:
         model.image_size = episode.image_size
+    split = _normalize_split_config(split, dataset)
     return AppConfig(
         dataset=dataset,
+        split=split,
         episode=episode,
         model=model,
         train=train,

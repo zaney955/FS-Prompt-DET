@@ -59,6 +59,27 @@ def _match_at_threshold(pred_boxes: torch.Tensor, gt_boxes: torch.Tensor, iou_th
     return tp, fp
 
 
+def _proposal_hits_at_k(
+    proposal_boxes: torch.Tensor,
+    gt_boxes: torch.Tensor,
+    ks: tuple[int, ...],
+    iou_threshold: float,
+) -> dict[int, int]:
+    if proposal_boxes.numel() == 0 or gt_boxes.numel() == 0:
+        return {k: 0 for k in ks}
+    hits: dict[int, int] = {}
+    max_k = min(max(ks), proposal_boxes.size(0))
+    ious = box_iou(proposal_boxes[:max_k], gt_boxes)
+    for k in ks:
+        limited = ious[: min(k, ious.size(0))]
+        if limited.numel() == 0:
+            hits[k] = 0
+            continue
+        matched = limited.max(dim=0).values >= iou_threshold
+        hits[k] = int(matched.sum().item())
+    return hits
+
+
 def postprocess_class_predictions(
     pred_boxes: torch.Tensor,
     pred_scores: torch.Tensor,
@@ -134,6 +155,8 @@ class EpisodeEvaluator:
         rerank_iou_weight: float = 0.15,
         containment_threshold: float = 0.85,
         containment_area_ratio: float = 0.6,
+        proposal_recall_ks: tuple[int, ...] | None = None,
+        proposal_iou_threshold: float = 0.5,
     ) -> None:
         self.iou_thresholds = iou_thresholds or tuple(round(0.5 + 0.05 * idx, 2) for idx in range(10))
         self.score_threshold = score_threshold
@@ -144,6 +167,8 @@ class EpisodeEvaluator:
         self.rerank_iou_weight = rerank_iou_weight
         self.containment_threshold = containment_threshold
         self.containment_area_ratio = containment_area_ratio
+        self.proposal_recall_ks = proposal_recall_ks or (10, 50, 100, 300)
+        self.proposal_iou_threshold = proposal_iou_threshold
         self.tp = 0
         self.fp = 0
         self.fn = 0
@@ -158,17 +183,35 @@ class EpisodeEvaluator:
         self.ap_values: dict[float, list[float]] = {threshold: [] for threshold in self.iou_thresholds}
         self.max_score_sum = 0.0
         self.scored_class_count = 0
+        self.raw_max_score_sum = 0.0
+        self.raw_scored_class_count = 0
         self.best_iou_top20_sum = 0.0
         self.positive_class_count = 0
+        self.raw_positive_candidates = 0
+        self.gated_positive_candidates = 0
+        self.proposal_hits = {k: 0 for k in self.proposal_recall_ks}
+        self.proposal_gt_count = 0
 
     def update(self, predictions: list[EpisodePrediction], episodes: list[EpisodeSample]) -> None:
         for prediction, episode in zip(predictions, episodes):
             negative_query = bool(episode.metadata.get("negative_query", False))
             negative_query_any_fp = {threshold: False for threshold in self.threshold_sweep}
+            if episode.query_boxes.numel() > 0:
+                proposal_hits = _proposal_hits_at_k(
+                    prediction.proposal_boxes_xyxy,
+                    episode.query_boxes,
+                    ks=self.proposal_recall_ks,
+                    iou_threshold=self.proposal_iou_threshold,
+                )
+                self.proposal_gt_count += int(episode.query_boxes.size(0))
+                for k, hits in proposal_hits.items():
+                    self.proposal_hits[k] += hits
+            raw_prompt_probabilities = prediction.class_logits.softmax(dim=-1)[:, 1:]
             for class_id in range(episode.num_episode_classes):
                 gt_mask = episode.query_episode_class_ids == class_id
                 gt_boxes = episode.query_boxes[gt_mask]
                 all_pred_scores = prediction.scores[:, class_id]
+                raw_pred_scores = raw_prompt_probabilities[:, class_id]
                 all_pred_boxes = prediction.pred_boxes_xyxy
                 pred_boxes, pred_scores = postprocess_class_predictions(
                     all_pred_boxes,
@@ -183,6 +226,11 @@ class EpisodeEvaluator:
                 if all_pred_scores.numel() > 0:
                     self.max_score_sum += float(all_pred_scores.max().item())
                     self.scored_class_count += 1
+                if raw_pred_scores.numel() > 0:
+                    self.raw_max_score_sum += float(raw_pred_scores.max().item())
+                    self.raw_scored_class_count += 1
+                    self.raw_positive_candidates += int((raw_pred_scores >= self.score_threshold).sum().item())
+                    self.gated_positive_candidates += int((all_pred_scores >= self.score_threshold).sum().item())
                 if gt_boxes.numel() == 0:
                     self.absent_class_count += 1
                     for threshold in self.threshold_sweep:
@@ -310,5 +358,11 @@ class EpisodeEvaluator:
             "absent_class_fp_rate": self.absent_class_fp / max(self.absent_class_count, 1),
             "b_abs": 1.0 / (1.0 + (self.absent_class_fp / max(self.absent_class_count, 1))),
             "avg_max_score": self.max_score_sum / max(self.scored_class_count, 1),
+            "avg_raw_max_score": self.raw_max_score_sum / max(self.raw_scored_class_count, 1),
+            "gate_survival_rate": self.gated_positive_candidates / max(self.raw_positive_candidates, 1),
             "avg_best_iou_top20": self.best_iou_top20_sum / max(self.positive_class_count, 1),
+            **{
+                f"proposal_recall@{k}": self.proposal_hits[k] / max(self.proposal_gt_count, 1)
+                for k in self.proposal_recall_ks
+            },
         }

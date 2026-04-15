@@ -12,13 +12,27 @@ from fs_prompt_det.structures import EpisodeSample
 
 
 class BaseEpisodeDataset(Dataset[EpisodeSample], abc.ABC):
-    def __init__(self, config: EpisodeSamplingConfig, length: int = 1000) -> None:
+    def __init__(
+        self,
+        config: EpisodeSamplingConfig,
+        length: int = 1000,
+        *,
+        allowed_class_ids: list[int] | None = None,
+        protocol: str = "base_only",
+        base_class_ids: list[int] | None = None,
+        novel_class_ids: list[int] | None = None,
+    ) -> None:
         self.config = config
         self.length = length
         self.epoch = 0
         self.class_to_image_ids: dict[int, set[int]] = defaultdict(set)
         self.class_to_ann_refs: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        self.image_id_to_class_ids: dict[int, set[int]] = defaultdict(set)
         self.image_ids: list[int] = []
+        self.allowed_class_ids = set(int(class_id) for class_id in allowed_class_ids) if allowed_class_ids else None
+        self.protocol = protocol
+        self.base_class_ids = set(int(class_id) for class_id in (base_class_ids or []))
+        self.novel_class_ids = set(int(class_id) for class_id in (novel_class_ids or []))
 
     def __len__(self) -> int:
         return self.length
@@ -36,18 +50,39 @@ class BaseEpisodeDataset(Dataset[EpisodeSample], abc.ABC):
             class_id
             for class_id, ann_refs in self.class_to_ann_refs.items()
             if len(ann_refs) >= self.config.min_class_instances
+            and (self.allowed_class_ids is None or class_id in self.allowed_class_ids)
         )
 
     def _sample_episode_classes(self, rng: random.Random) -> list[int]:
         eligible = self.eligible_classes
         if not eligible:
             raise RuntimeError("No eligible classes available for episodic sampling.")
+        if self.protocol == "mixed" and self.base_class_ids and self.novel_class_ids:
+            base_eligible = [class_id for class_id in eligible if class_id in self.base_class_ids]
+            novel_eligible = [class_id for class_id in eligible if class_id in self.novel_class_ids]
+            if base_eligible and novel_eligible:
+                max_classes = min(self.config.max_prompt_classes, len(eligible))
+                min_classes = min(max(self.config.min_prompt_classes, 2), max_classes)
+                k = rng.randint(min_classes, max_classes)
+                selected = [rng.choice(base_eligible), rng.choice(novel_eligible)]
+                remaining = [class_id for class_id in eligible if class_id not in set(selected)]
+                extra_count = min(max(k - len(selected), 0), len(remaining))
+                if extra_count > 0:
+                    selected.extend(rng.sample(remaining, k=extra_count))
+                rng.shuffle(selected)
+                return selected
         max_classes = min(self.config.max_prompt_classes, len(eligible))
         min_classes = min(self.config.min_prompt_classes, max_classes)
         k = rng.randint(min_classes, max_classes)
         selected = rng.sample(eligible, k=k)
         rng.shuffle(selected)
         return selected
+
+    def _image_contains_any(self, image_id: int, class_ids: set[int]) -> bool:
+        if not class_ids:
+            return False
+        image_class_ids = self.image_id_to_class_ids.get(image_id, set())
+        return bool(image_class_ids & class_ids)
 
     @abc.abstractmethod
     def _load_image_and_annotations(self, image_id: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -100,6 +135,18 @@ class BaseEpisodeDataset(Dataset[EpisodeSample], abc.ABC):
         positive_candidates = list(positive_query_ids - prompt_image_ids) or list(positive_query_ids)
         negative_candidates = list(negative_query_ids - prompt_image_ids) or list(negative_query_ids)
 
+        selected_base_class_ids = set(episode_dataset_class_ids) & self.base_class_ids
+        selected_novel_class_ids = set(episode_dataset_class_ids) & self.novel_class_ids
+        if self.protocol == "mixed" and selected_base_class_ids and selected_novel_class_ids:
+            mixed_positive_candidates = [
+                image_id
+                for image_id in positive_candidates
+                if self._image_contains_any(image_id, selected_base_class_ids)
+                and self._image_contains_any(image_id, selected_novel_class_ids)
+            ]
+            if mixed_positive_candidates:
+                positive_candidates = mixed_positive_candidates
+
         sample_negative = bool(negative_candidates) and rng.random() < self.config.query_negative_prob
         query_image_id = rng.choice(negative_candidates if sample_negative else positive_candidates)
         query_image, query_all_boxes, query_all_dataset_class_ids = self._load_image_and_annotations(query_image_id)
@@ -130,6 +177,7 @@ class BaseEpisodeDataset(Dataset[EpisodeSample], abc.ABC):
                 "query_image_id": query_image_id,
                 "prompt_image_ids": sorted(prompt_image_ids),
                 "negative_query": sample_negative,
+                "protocol": self.protocol,
             },
         )
 

@@ -30,3 +30,6 @@ dist/
 cache/
 outputs/
 prompt_sets/
+
+line
+test.json

@@ -27,8 +27,20 @@ class YoloTxtEpisodeDataset(BaseEpisodeDataset):
         dataset_config: DatasetConfig,
         length: int = 1000,
         class_names: list[str] | None = None,
+        *,
+        allowed_class_ids: list[int] | None = None,
+        protocol: str = "base_only",
+        base_class_ids: list[int] | None = None,
+        novel_class_ids: list[int] | None = None,
     ) -> None:
-        super().__init__(config=config, length=length)
+        super().__init__(
+            config=config,
+            length=length,
+            allowed_class_ids=allowed_class_ids,
+            protocol=protocol,
+            base_class_ids=base_class_ids,
+            novel_class_ids=novel_class_ids,
+        )
         self.image_list_file = Path(image_list_file)
         self.labels_dir = Path(labels_dir)
         self.dataset_config = dataset_config
@@ -59,6 +71,7 @@ class YoloTxtEpisodeDataset(BaseEpisodeDataset):
                 "labels": labels,
             }
             self.image_ids.append(image_id)
+            self.image_id_to_class_ids[image_id].update(int(class_id) for class_id in labels.tolist())
             for ann_idx, class_id in enumerate(labels.tolist()):
                 self.class_to_image_ids[class_id].add(image_id)
                 self.class_to_ann_refs[class_id].append((image_id, ann_idx))

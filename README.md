@@ -41,7 +41,7 @@ conda run -n yolov11 python prompt_detect.py \
   --prompt-input /path/to/prompt_images.txt \
   --prompt-labels-dir /path/to/prompt_labels \
   --config configs/Shanghai4C.toml \
-  --weights ./outputs/Shanghai4C/exp14/best_precision.pt \
+  --weights ./outputs/Shanghai4C/exp14/best.pt \
   --output ./outputs/prompt_detect/results.jsonl \
   --vis-dir ./outputs/prompt_detect/vis \
   --batch-size 1 \
@@ -54,6 +54,7 @@ conda run -n yolov11 python prompt_detect.py \
 - Region proposals are class-agnostic; prompt classes are injected only at the ROI classification stage.
 - Prompt detection no longer depends on JSON prompt-set files; prompts are built directly from prompt images and their labels.
 - For prompt detection, VOC XML prompt labels use `<name>` as the class name; YOLO txt prompt labels use the numeric class id as the class name.
-- Training saves `last.pt`, `best.pt`, `best_f1.pt`, and `best_precision.pt`.
+- Training saves `last.pt`, `best.pt`, `best_map.pt`, `best_f1.pt`, and protocol-specific checkpoints such as `best_base.pt`, `best_novel.pt`, and `best_mixed.pt`.
+- `configs/Shanghai4C.toml` now includes a `split` section so train/eval can distinguish base and novel prompt classes.
 - In multi-GPU mode, `batch_size` is per process / per GPU.
 - When `dataset.resize_cache_enabled = true`, the main process prewarms letterboxed image cache under `resize_cache_dir/imgsz_<image_size>/...` before dataset construction.

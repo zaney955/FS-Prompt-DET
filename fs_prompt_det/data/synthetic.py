@@ -18,8 +18,20 @@ class SyntheticEpisodeDataset(BaseEpisodeDataset):
         num_images: int = 256,
         num_classes: int = 8,
         length: int = 1000,
+        *,
+        allowed_class_ids: list[int] | None = None,
+        protocol: str = "base_only",
+        base_class_ids: list[int] | None = None,
+        novel_class_ids: list[int] | None = None,
     ) -> None:
-        super().__init__(config=config, length=length)
+        super().__init__(
+            config=config,
+            length=length,
+            allowed_class_ids=allowed_class_ids,
+            protocol=protocol,
+            base_class_ids=base_class_ids,
+            novel_class_ids=novel_class_ids,
+        )
         self.num_classes = num_classes
         self.records: dict[int, dict[str, torch.Tensor | list[int]]] = {}
         self._build_corpus(num_images=num_images)
@@ -76,6 +88,7 @@ class SyntheticEpisodeDataset(BaseEpisodeDataset):
                 "labels": torch.tensor(labels, dtype=torch.long),
             }
             for cls in set(labels):
+                self.image_id_to_class_ids[next_image_id].add(cls)
                 self.class_to_image_ids[cls].add(next_image_id)
                 class_indices = (self.records[next_image_id]["labels"] == cls).nonzero(as_tuple=False).flatten().tolist()
                 for ann_idx in class_indices:
