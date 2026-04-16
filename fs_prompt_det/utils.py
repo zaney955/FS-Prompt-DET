@@ -6,7 +6,11 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from torchvision.transforms import functional as TF
 from torchvision.ops import generalized_box_iou
+
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 def seed_everything(seed: int) -> None:
@@ -73,6 +77,10 @@ def pad_tensor_list(tensors: list[torch.Tensor], pad_value: float = 0.0) -> tupl
     return padded, mask
 
 
+def imagenet_normalize(image_tensor: torch.Tensor) -> torch.Tensor:
+    return TF.normalize(image_tensor, mean=IMAGENET_MEAN, std=IMAGENET_STD)
+
+
 def sigmoid_focal_binary_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
@@ -90,6 +98,19 @@ def sigmoid_focal_binary_loss(
         loss = loss * weights
     denom = weights.sum() if weights is not None else torch.tensor(loss.numel(), device=loss.device)
     return loss.sum() / denom.clamp_min(1.0)
+
+
+def varifocal_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    alpha: float = 0.75,
+    gamma: float = 2.0,
+) -> torch.Tensor:
+    pred_prob = logits.sigmoid()
+    targets = targets.clamp(0.0, 1.0)
+    focal_weight = targets + alpha * (pred_prob - targets).abs().pow(gamma) * (targets <= 0.0).float()
+    loss = F.binary_cross_entropy_with_logits(logits, targets, reduction="none") * focal_weight
+    return loss.sum() / torch.tensor(loss.numel(), device=loss.device).clamp_min(1.0)
 
 
 def giou_loss(pred_boxes_xyxy: torch.Tensor, gt_boxes_xyxy: torch.Tensor) -> torch.Tensor:

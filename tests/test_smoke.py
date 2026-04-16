@@ -4,8 +4,9 @@ from torch.utils.data import DataLoader
 from fs_prompt_det.config import EpisodeSamplingConfig, ModelConfig
 from fs_prompt_det.data import SyntheticEpisodeDataset, collate_episodes
 from fs_prompt_det.losses import PromptDetectionLoss
-from fs_prompt_det.metrics import EpisodeEvaluator
+from fs_prompt_det.metrics import EpisodeEvaluator, postprocess_class_predictions
 from fs_prompt_det.model import PromptConditionedDetector
+from train import parse_args_from
 
 
 def test_smoke_forward_and_loss():
@@ -41,9 +42,17 @@ def test_smoke_forward_and_loss():
     assert len(predictions) == 2
     assert torch.isfinite(loss_dict["loss"])
     assert predictions[0].scores.ndim == 2
+    assert predictions[0].match_logits.shape == predictions[0].scores.shape
+    assert predictions[0].quality_logits.shape == predictions[0].scores.shape
+    assert predictions[0].objectness_logits.ndim == 1
+    assert predictions[0].counterfactual_match_logits is not None
+    assert predictions[0].counterfactual_quality_logits is not None
     assert "ap50" in metrics
     assert "proposal_recall@10" in metrics
-    assert "gate_survival_rate" in metrics
+    assert "score_survival_rate" in metrics
+    assert "roi_match_auc" in metrics
+    assert "roi_quality_auc" in metrics
+    assert "prompt_swap_sensitivity" in metrics
 
 
 def test_mixed_protocol_samples_base_and_novel_classes():
@@ -71,3 +80,38 @@ def test_mixed_protocol_samples_base_and_novel_classes():
         assert episode_class_ids & {0, 1}
         assert episode_class_ids & {2, 3}
         assert sample.metadata["protocol"] == "mixed"
+
+
+def test_postprocess_supports_half_precision_scores():
+    pred_boxes = torch.tensor(
+        [
+            [0.10, 0.10, 0.40, 0.40],
+            [0.12, 0.12, 0.42, 0.42],
+            [0.60, 0.60, 0.90, 0.90],
+        ],
+        dtype=torch.float32,
+    )
+    pred_scores = torch.tensor([0.9, 0.8, 0.3], dtype=torch.float16)
+
+    boxes, scores = postprocess_class_predictions(
+        pred_boxes,
+        pred_scores,
+        nms_iou_threshold=0.5,
+        topk_per_class=10,
+        rerank_iou_threshold=0.3,
+        rerank_iou_weight=0.15,
+    )
+
+    assert boxes.ndim == 2
+    assert scores.ndim == 1
+    assert scores.dtype == pred_scores.dtype
+
+
+def test_train_cli_resume_flag_supports_auto_and_explicit_path():
+    auto_args = parse_args_from(["--config", "configs/Shanghai4C.toml", "--resume"])
+    explicit_args = parse_args_from(
+        ["--config", "configs/Shanghai4C.toml", "--resume", "outputs/Shanghai4C/exp20/last.pt"]
+    )
+
+    assert auto_args.resume == "__AUTO_RESUME__"
+    assert explicit_args.resume == "outputs/Shanghai4C/exp20/last.pt"

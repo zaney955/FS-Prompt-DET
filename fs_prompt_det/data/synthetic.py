@@ -9,6 +9,7 @@ from torchvision.transforms import functional as TF
 
 from fs_prompt_det.config import EpisodeSamplingConfig
 from fs_prompt_det.data.episode_dataset import BaseEpisodeDataset
+from fs_prompt_det.utils import imagenet_normalize
 
 
 class SyntheticEpisodeDataset(BaseEpisodeDataset):
@@ -83,7 +84,7 @@ class SyntheticEpisodeDataset(BaseEpisodeDataset):
                 labels.append(cls)
                 images_by_class[cls] += 1
             self.records[next_image_id] = {
-                "image": TF.to_tensor(image),
+                "image": imagenet_normalize(TF.to_tensor(image)),
                 "boxes": torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4),
                 "labels": torch.tensor(labels, dtype=torch.long),
             }

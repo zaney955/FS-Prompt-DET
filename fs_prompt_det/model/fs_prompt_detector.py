@@ -45,18 +45,37 @@ class PromptSetEncoder(nn.Module):
         )
         self.instance_score = nn.Linear(config.hidden_dim, 1)
 
+    def _select_prompt_tokens(
+        self,
+        class_instance_tokens: torch.Tensor,
+        fused_global: torch.Tensor,
+        instance_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        flattened_tokens = class_instance_tokens.reshape(-1, self.hidden_dim)
+        if flattened_tokens.size(0) <= self.max_prompt_tokens:
+            return flattened_tokens
+
+        normalized_tokens = F.normalize(flattened_tokens, dim=-1)
+        normalized_global = F.normalize(fused_global.unsqueeze(0), dim=-1).squeeze(0)
+        token_scores = torch.matmul(normalized_tokens, normalized_global)
+        instance_prior = instance_weights.repeat_interleave(class_instance_tokens.size(1))
+        token_scores = token_scores + instance_prior
+        top_idx = token_scores.topk(self.max_prompt_tokens).indices
+        return flattened_tokens[top_idx]
+
     def forward(
         self,
         roi_embeddings: torch.Tensor,
         roi_features: torch.Tensor,
         prompt_episode_class_ids: list[torch.Tensor],
+        episode_dataset_class_ids: torch.Tensor,
     ) -> PromptMemory:
         roi_labels = torch.cat(prompt_episode_class_ids, dim=0)
         roi_tokens = self.token_proj(roi_features.flatten(2).transpose(1, 2))
 
         class_globals: list[torch.Tensor] = []
         class_tokens: list[torch.Tensor] = []
-        class_ids: list[int] = []
+        dataset_class_ids: list[int] = []
         instance_counts: list[int] = []
         for class_id in torch.unique(roi_labels).tolist():
             class_mask = roi_labels == class_id
@@ -64,19 +83,15 @@ class PromptSetEncoder(nn.Module):
             class_instance_tokens = roi_tokens[class_mask]
             weights = torch.softmax(self.instance_score(class_embeddings).squeeze(-1), dim=0)
             fused_global = (weights.unsqueeze(-1) * class_embeddings).sum(dim=0)
-            flattened_tokens = (class_instance_tokens * weights[:, None, None]).reshape(-1, self.hidden_dim)
-            if flattened_tokens.size(0) > self.max_prompt_tokens:
-                token_scores = flattened_tokens.norm(dim=-1)
-                top_idx = token_scores.topk(self.max_prompt_tokens).indices
-                flattened_tokens = flattened_tokens[top_idx]
+            flattened_tokens = self._select_prompt_tokens(class_instance_tokens, fused_global, weights)
             class_globals.append(fused_global)
             class_tokens.append(flattened_tokens)
-            class_ids.append(int(class_id))
+            dataset_class_ids.append(int(episode_dataset_class_ids[class_id].item()))
             instance_counts.append(int(class_mask.sum().item()))
 
         local_tokens, local_token_mask = pad_tensor_list(class_tokens, pad_value=0.0)
         return PromptMemory(
-            episode_class_ids=torch.tensor(class_ids, dtype=torch.long, device=roi_embeddings.device),
+            dataset_class_ids=torch.tensor(dataset_class_ids, dtype=torch.long, device=roi_embeddings.device),
             global_vectors=torch.stack(class_globals, dim=0),
             local_tokens=local_tokens,
             local_token_mask=local_token_mask,
@@ -87,8 +102,6 @@ class PromptSetEncoder(nn.Module):
 class PromptConditionalROIHead(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
-        self.inference_bg_margin = config.inference_bg_margin
-        self.inference_class_margin = config.inference_class_margin
         dropout = 0.1
         self.query_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
         self.prompt_global_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
@@ -99,13 +112,31 @@ class PromptConditionalROIHead(nn.Module):
             dropout=dropout,
             batch_first=True,
         )
-        self.classifier = nn.Sequential(
+        self.match_head = nn.Sequential(
             nn.Linear(config.hidden_dim * 5, config.hidden_dim),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(config.hidden_dim, 1),
         )
-        self.background_head = nn.Sequential(
+        self.quality_head = nn.Sequential(
+            nn.Linear(config.hidden_dim * 5, config.hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(config.hidden_dim, 1),
+        )
+        self.aux_classifier = nn.Sequential(
+            nn.Linear(config.hidden_dim * 5, config.hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(config.hidden_dim, 1),
+        )
+        self.objectness_head = nn.Sequential(
+            nn.LayerNorm(config.hidden_dim),
+            nn.Linear(config.hidden_dim, config.hidden_dim),
+            nn.GELU(),
+            nn.Linear(config.hidden_dim, 1),
+        )
+        self.aux_background_head = nn.Sequential(
             nn.LayerNorm(config.hidden_dim),
             nn.Linear(config.hidden_dim, config.hidden_dim),
             nn.GELU(),
@@ -118,58 +149,62 @@ class PromptConditionalROIHead(nn.Module):
             nn.Linear(config.hidden_dim, 4),
         )
 
-    def forward(
+    def _build_pairwise_fusion(
         self,
         query_embeddings: torch.Tensor,
         prompt_memory: PromptMemory,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if query_embeddings.numel() == 0:
-            empty_logits = query_embeddings.new_empty((0, prompt_memory.global_vectors.size(0) + 1))
-            empty_scores = query_embeddings.new_empty((0, prompt_memory.global_vectors.size(0)))
-            empty_deltas = query_embeddings.new_empty((0, 4))
-            return empty_logits, empty_deltas, empty_scores
-
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         query_features = self.query_proj(query_embeddings)
         query_batch = query_features.unsqueeze(0)
         prompt_globals = self.prompt_global_proj(prompt_memory.global_vectors)
         prompt_tokens = self.prompt_token_proj(prompt_memory.local_tokens)
 
-        prompt_logits_per_class: list[torch.Tensor] = []
+        fused_features: list[torch.Tensor] = []
         for class_idx in range(prompt_memory.global_vectors.size(0)):
             class_mask = prompt_memory.local_token_mask[class_idx]
             class_tokens = prompt_tokens[class_idx, class_mask].unsqueeze(0)
             attended_tokens, _ = self.cross_attn(query_batch, class_tokens, class_tokens, need_weights=False)
             attended_tokens = attended_tokens.squeeze(0)
             class_global = prompt_globals[class_idx].unsqueeze(0).expand_as(attended_tokens)
-            fusion_input = torch.cat(
-                (
-                    query_features,
-                    attended_tokens,
-                    class_global,
-                    query_features * attended_tokens,
-                    query_features * class_global,
-                ),
-                dim=-1,
+            fused_features.append(
+                torch.cat(
+                    (
+                        query_features,
+                        attended_tokens,
+                        class_global,
+                        query_features * attended_tokens,
+                        query_features * class_global,
+                    ),
+                    dim=-1,
+                )
             )
-            prompt_logits_per_class.append(self.classifier(fusion_input).squeeze(-1))
+        return query_features, torch.stack(fused_features, dim=1)
 
-        prompt_logits = torch.stack(prompt_logits_per_class, dim=-1)
-        background_logit = self.background_head(query_features)
-        classification_logits = torch.cat((background_logit, prompt_logits), dim=-1)
-        class_probabilities = classification_logits.softmax(dim=-1)
-        prompt_scores = class_probabilities[:, 1:]
-        background_logit_expanded = background_logit.expand_as(prompt_logits)
-        bg_margin_mask = (prompt_logits - background_logit_expanded) >= self.inference_bg_margin
-        if prompt_logits.size(-1) > 1:
-            other_prompt_logits = prompt_logits.unsqueeze(1).expand(-1, prompt_logits.size(-1), -1)
-            diagonal_mask = torch.eye(prompt_logits.size(-1), device=prompt_logits.device, dtype=torch.bool).unsqueeze(0)
-            competing_prompt_logits = other_prompt_logits.masked_fill(diagonal_mask, float("-inf")).amax(dim=-1)
-            class_margin_mask = (prompt_logits - competing_prompt_logits) >= self.inference_class_margin
-        else:
-            class_margin_mask = torch.ones_like(prompt_logits, dtype=torch.bool)
-        scores = prompt_scores * bg_margin_mask.float() * class_margin_mask.float()
+    def forward(
+        self,
+        query_embeddings: torch.Tensor,
+        prompt_memory: PromptMemory,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        num_prompt_classes = prompt_memory.global_vectors.size(0)
+        if query_embeddings.numel() == 0:
+            empty_logits = query_embeddings.new_empty((0, num_prompt_classes + 1))
+            empty_match_logits = query_embeddings.new_empty((0, num_prompt_classes))
+            empty_quality_logits = query_embeddings.new_empty((0, num_prompt_classes))
+            empty_objectness = query_embeddings.new_empty((0,))
+            empty_scores = query_embeddings.new_empty((0, num_prompt_classes))
+            empty_deltas = query_embeddings.new_empty((0, 4))
+            return empty_logits, empty_match_logits, empty_quality_logits, empty_objectness, empty_deltas, empty_scores
+
+        query_features, fused_features = self._build_pairwise_fusion(query_embeddings, prompt_memory)
+        match_logits = self.match_head(fused_features).squeeze(-1)
+        quality_logits = self.quality_head(fused_features).squeeze(-1)
+        aux_prompt_logits = self.aux_classifier(fused_features).squeeze(-1)
+        objectness_logits = self.objectness_head(query_features).squeeze(-1)
+        background_logit = self.aux_background_head(query_features)
+        classification_logits = torch.cat((background_logit, aux_prompt_logits), dim=-1)
+        scores = quality_logits.sigmoid()
         box_deltas = self.box_regressor(query_features)
-        return classification_logits, box_deltas, scores
+        return classification_logits, match_logits, quality_logits, objectness_logits, box_deltas, scores
 
 
 class PromptConditionedDetector(nn.Module):
@@ -233,7 +268,46 @@ class PromptConditionedDetector(nn.Module):
         prompt_abs_boxes = [boxes * float(self.image_size) for boxes in episode.prompt_boxes]
         pooled_features = self.roi_pool(prompt_feature_dict, prompt_abs_boxes, image_shapes)
         roi_embeddings = self.roi_box_head(pooled_features)
-        return self.prompt_encoder(roi_embeddings, pooled_features, episode.prompt_episode_class_ids)
+        return self.prompt_encoder(
+            roi_embeddings,
+            pooled_features,
+            episode.prompt_episode_class_ids,
+            episode.episode_dataset_class_ids,
+        )
+
+    def _subset_prompt_memory(self, prompt_memory: PromptMemory, keep_idx: torch.Tensor) -> PromptMemory | None:
+        if keep_idx.numel() == 0:
+            return None
+        return PromptMemory(
+            dataset_class_ids=prompt_memory.dataset_class_ids[keep_idx],
+            global_vectors=prompt_memory.global_vectors[keep_idx],
+            local_tokens=prompt_memory.local_tokens[keep_idx],
+            local_token_mask=prompt_memory.local_token_mask[keep_idx],
+            instance_counts=prompt_memory.instance_counts[keep_idx],
+        )
+
+    def _select_counterfactual_prompt_memory(
+        self,
+        current_episode: EpisodeSample,
+        prompt_memories: list[PromptMemory],
+        current_index: int,
+    ) -> PromptMemory | None:
+        if len(prompt_memories) <= 1:
+            return None
+        current_dataset_class_ids = set(current_episode.episode_dataset_class_ids.tolist())
+        for offset in range(1, len(prompt_memories)):
+            candidate = prompt_memories[(current_index + offset) % len(prompt_memories)]
+            keep_idx = torch.nonzero(
+                ~torch.isin(
+                    candidate.dataset_class_ids,
+                    candidate.dataset_class_ids.new_tensor(list(current_dataset_class_ids)),
+                ),
+                as_tuple=False,
+            ).squeeze(-1)
+            subset = self._subset_prompt_memory(candidate, keep_idx)
+            if subset is not None:
+                return subset
+        return None
 
     def _decode_boxes(self, proposal_boxes_abs: torch.Tensor, box_deltas: torch.Tensor) -> torch.Tensor:
         if proposal_boxes_abs.numel() == 0:
@@ -281,16 +355,36 @@ class PromptConditionedDetector(nn.Module):
             )
             pooled_features = self.roi_pool(single_feature_dict, [proposal_boxes_abs], [(self.image_size, self.image_size)])
             roi_embeddings = self.roi_box_head(pooled_features)
-            classification_logits, box_deltas, scores = self.roi_head(roi_embeddings, prompt_memory)
+            classification_logits, match_logits, quality_logits, objectness_logits, box_deltas, scores = self.roi_head(
+                roi_embeddings,
+                prompt_memory,
+            )
+            counterfactual_match_logits = None
+            counterfactual_quality_logits = None
+            counterfactual_prompt_memory = self._select_counterfactual_prompt_memory(
+                episode,
+                prompt_memories,
+                episode_idx,
+            )
+            if counterfactual_prompt_memory is not None:
+                _, counterfactual_match_logits, counterfactual_quality_logits, _, _, _ = self.roi_head(
+                    roi_embeddings,
+                    counterfactual_prompt_memory,
+                )
             refined_boxes_abs = self._decode_boxes(proposal_boxes_abs, box_deltas)
             predictions.append(
                 EpisodePrediction(
                     proposal_boxes_xyxy=normalize_boxes_xyxy(proposal_boxes_abs, self.image_size),
                     pred_boxes_xyxy=normalize_boxes_xyxy(refined_boxes_abs, self.image_size),
                     class_logits=classification_logits,
+                    match_logits=match_logits,
+                    quality_logits=quality_logits,
+                    objectness_logits=objectness_logits,
                     box_deltas=box_deltas,
                     scores=scores,
                     prompt_memory=prompt_memory,
+                    counterfactual_match_logits=counterfactual_match_logits,
+                    counterfactual_quality_logits=counterfactual_quality_logits,
                     aux_losses=shared_aux_losses,
                 )
             )

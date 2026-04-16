@@ -17,6 +17,7 @@ from fs_prompt_det.resize_cache import (
 )
 from fs_prompt_det.metrics import postprocess_class_predictions
 from fs_prompt_det.structures import EpisodePrediction, EpisodeSample
+from fs_prompt_det.utils import imagenet_normalize
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -62,11 +63,6 @@ def load_yolo_labels(label_path: str | Path) -> tuple[torch.Tensor, torch.Tensor
             boxes.append([x1, y1, x2, y2])
             labels.append(class_id)
     return torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4), torch.tensor(labels, dtype=torch.long)
-
-
-def find_label_path(labels_dir: str | Path, image_path: str | Path) -> Path:
-    return Path(labels_dir) / f"{Path(image_path).stem}.txt"
-
 
 def find_supported_label_path(labels_dir: str | Path, image_path: str | Path) -> Path:
     labels_dir = Path(labels_dir)
@@ -189,10 +185,10 @@ def _load_letterboxed_image(image_path: Path, config: AppConfig) -> tuple[torch.
             cached_image_path = image_cache_path
     if cached_image_path is not None and cache_meta is not None:
         image = Image.open(cached_image_path).convert("RGB")
-        return TF.to_tensor(image), cache_meta
+        return imagenet_normalize(TF.to_tensor(image)), cache_meta
     image = Image.open(image_path).convert("RGB")
     image, meta = letterbox_image(image, image_size=config.episode.image_size)
-    return TF.to_tensor(image), meta
+    return imagenet_normalize(TF.to_tensor(image)), meta
 
 
 def inverse_transform_boxes_from_letterbox(boxes_xyxy_norm: torch.Tensor, meta: dict[str, float | int]) -> torch.Tensor:

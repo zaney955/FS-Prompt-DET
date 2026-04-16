@@ -14,6 +14,7 @@ from fs_prompt_det.resize_cache import (
     load_cache_meta,
     transform_boxes_for_letterbox,
 )
+from fs_prompt_det.utils import imagenet_normalize
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -105,12 +106,12 @@ class YoloTxtEpisodeDataset(BaseEpisodeDataset):
         cached_image_path = record["cached_image_path"]
         if cached_image_path is not None and cache_meta is not None:
             image = Image.open(cached_image_path).convert("RGB")
-            tensor = TF.to_tensor(image)
+            tensor = imagenet_normalize(TF.to_tensor(image))
             transformed_boxes = transform_boxes_for_letterbox(boxes, cache_meta)
             return tensor, transformed_boxes, record["labels"]
 
         image = Image.open(record["image_path"]).convert("RGB")
         image, meta = letterbox_image(image, image_size=self.config.image_size)
-        tensor = TF.to_tensor(image)
+        tensor = imagenet_normalize(TF.to_tensor(image))
         transformed_boxes = transform_boxes_for_letterbox(boxes, meta)
         return tensor, transformed_boxes, record["labels"]

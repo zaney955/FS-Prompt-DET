@@ -8,8 +8,7 @@ from pathlib import Path
 from fs_prompt_det.config import load_app_config
 from fs_prompt_det.inference import (
     build_prompt_set_payload,
-    find_label_path,
-    load_yolo_labels,
+    load_image_annotations,
     resolve_image_paths,
     save_prompt_set,
 )
@@ -18,9 +17,16 @@ from PIL import Image
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Generate random prompt set JSON files from images and YOLO labels.")
+    parser = argparse.ArgumentParser(
+        description="Generate random prompt-set JSON files from images and supported label files."
+    )
     parser.add_argument("--input", type=str, required=True, help="Image txt file or image directory.")
-    parser.add_argument("--labels-dir", type=str, required=True, help="YOLO label directory.")
+    parser.add_argument(
+        "--labels-dir",
+        type=str,
+        required=True,
+        help="Label directory. Supports YOLO txt and VOC xml files matched by image stem.",
+    )
     parser.add_argument("--output-dir", type=str, required=True, help="Directory to save prompt set JSON files.")
     parser.add_argument("--num-sets", type=int, required=True, help="Number of prompt set files to generate.")
     parser.add_argument("--config", type=str, default="configs/Shanghai4C.toml", help="Config file for class names and image size.")
@@ -44,8 +50,8 @@ def main() -> None:
 
     records: list[dict] = []
     class_to_records: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    for image_idx, image_path in enumerate(image_paths):
-        boxes, labels = load_yolo_labels(find_label_path(labels_dir, image_path))
+    for image_path in image_paths:
+        boxes, labels, _ = load_image_annotations(labels_dir, image_path, config.dataset.class_names)
         if labels.numel() == 0:
             continue
         records.append({"image_path": image_path, "boxes": boxes, "labels": labels})

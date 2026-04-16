@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 from pathlib import Path
+from typing import Sequence
 
 import torch
 from torch.nn.parallel import DistributedDataParallel
@@ -113,10 +114,25 @@ def maybe_prewarm_resize_cache(config: AppConfig, device: torch.device) -> None:
         barrier(device)
 
 
-def parse_args() -> argparse.Namespace:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train the FS Prompt DET prototype from a single config file.")
     parser.add_argument("--config", type=str, required=True, help="Path to a TOML config file.")
-    return parser.parse_args()
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="__AUTO_RESUME__",
+        default=None,
+        help="Resume training. Use without a value to load <output_dir>/last.pt, or pass an explicit checkpoint path.",
+    )
+    return parser
+
+
+def parse_args() -> argparse.Namespace:
+    return _build_arg_parser().parse_args()
+
+
+def parse_args_from(argv: Sequence[str]) -> argparse.Namespace:
+    return _build_arg_parser().parse_args(list(argv))
 
 
 def _compute_best_map_score(metrics: dict[str, float]) -> float:
@@ -196,11 +212,15 @@ def _compute_deploy_selection(metrics: dict[str, object], config: AppConfig) -> 
 def _compute_protocol_score(protocol: str, metrics: dict[str, object], deploy: dict[str, float | bool], config: AppConfig) -> float:
     map_score = float(metrics.get("map50_95", 0.0))
     if protocol == "novel_only":
+        roi_quality_auc = float(metrics.get("roi_quality_auc", metrics.get("roi_match_auc", 0.0)))
+        prompt_swap_sensitivity = max(float(metrics.get("prompt_swap_sensitivity", 0.0)), 0.0)
         return (
-            0.35 * map_score
-            + 0.30 * float(deploy.get("f1@deploy", 0.0))
-            + 0.20 * float(deploy.get("recall@deploy", 0.0))
-            + 0.15 * float(deploy.get("b_abs@deploy", 0.0))
+            0.30 * map_score
+            + 0.25 * float(deploy.get("f1@deploy", 0.0))
+            + 0.15 * float(deploy.get("recall@deploy", 0.0))
+            + 0.10 * float(deploy.get("b_abs@deploy", 0.0))
+            + 0.15 * roi_quality_auc
+            + 0.05 * prompt_swap_sensitivity
         )
     if protocol == "mixed":
         return (
@@ -241,7 +261,10 @@ def _summarize_protocol_record(
         "avg_best_iou_top20": float(metrics.get("avg_best_iou_top20", 0.0)),
         "avg_max_score": float(metrics.get("avg_max_score", 0.0)),
         "avg_raw_max_score": float(metrics.get("avg_raw_max_score", 0.0)),
-        "gate_survival_rate": float(metrics.get("gate_survival_rate", 0.0)),
+        "score_survival_rate": float(metrics.get("score_survival_rate", 0.0)),
+        "roi_match_auc": float(metrics.get("roi_match_auc", 0.0)),
+        "roi_quality_auc": float(metrics.get("roi_quality_auc", 0.0)),
+        "prompt_swap_sensitivity": float(metrics.get("prompt_swap_sensitivity", 0.0)),
     }
     for key, value in metrics.items():
         if key.startswith("proposal_recall@"):
@@ -281,6 +304,13 @@ def _summarize_history_record(
 def main() -> None:
     args = parse_args()
     config = load_app_config(args.config)
+    cli_resume_requested = args.resume is not None
+    if args.resume == "__AUTO_RESUME__":
+        config.train.resume = ""
+        config.train.auto_resume = True
+    elif isinstance(args.resume, str):
+        config.train.resume = args.resume
+        config.train.auto_resume = False
     visible_gpu_ids = configure_visible_gpus(config.train.gpu_ids)
     print(f"[startup] parsed config={args.config} visible_gpu_ids={visible_gpu_ids}", flush=True)
     device, local_rank = setup_distributed(config.train.device)
@@ -350,6 +380,7 @@ def main() -> None:
     )
     amp_enabled = config.train.amp_enabled and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+    config_dict = dataclasses.asdict(config)
     start_epoch = 0
     best_fitness = float("-inf")
     best_map_score = float("-inf")
@@ -359,6 +390,9 @@ def main() -> None:
     best_protocol_metrics: dict[str, dict[str, object]] = {}
     checkpoint_model = model.module if isinstance(model, DistributedDataParallel) else model
     resume_path = resolve_resume_path(output_dir, config.train.resume, config.train.auto_resume)
+    if cli_resume_requested and resume_path is None:
+        expected_path = Path(config.train.resume) if config.train.resume else output_dir / "last.pt"
+        raise FileNotFoundError(f"Requested resume checkpoint not found: {expected_path}")
     if resume_path is not None:
         checkpoint = load_checkpoint(
             resume_path,
@@ -418,7 +452,6 @@ def main() -> None:
             barrier(device)
             if is_main_process() and eval_loaders:
                 eval_model = model.module if isinstance(model, DistributedDataParallel) else model
-                config_dict = dataclasses.asdict(config)
                 eval_results: dict[str, dict[str, object]] = {}
                 for protocol, eval_loader in eval_loaders.items():
                     eval_metrics = evaluate(

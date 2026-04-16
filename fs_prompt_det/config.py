@@ -27,8 +27,6 @@ class ModelConfig:
     roi_size: int = 7
     max_prompt_tokens: int = 64
     matcher_num_heads: int = 8
-    inference_bg_margin: float = 0.1
-    inference_class_margin: float = 0.05
 
 
 @dataclass(slots=True)
@@ -79,6 +77,9 @@ class LossConfig:
     rpn_objectness_weight: float = 1.0
     rpn_box_weight: float = 1.0
     classification_weight: float = 2.0
+    quality_weight: float = 2.0
+    objectness_weight: float = 1.0
+    aux_classification_weight: float = 0.5
     box_l1_weight: float = 3.0
     box_giou_weight: float = 1.5
     roi_fg_iou_thresh: float = 0.5
@@ -91,6 +92,8 @@ class LossConfig:
     class_margin: float = 0.25
     bg_margin_weight: float = 0.5
     class_margin_weight: float = 0.5
+    non_prompt_suppression_weight: float = 0.5
+    counterfactual_prompt_weight: float = 0.25
 
 
 @dataclass(slots=True)

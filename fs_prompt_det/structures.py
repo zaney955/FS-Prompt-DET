@@ -25,7 +25,7 @@ class EpisodeSample:
 
 @dataclass
 class PromptMemory:
-    episode_class_ids: torch.Tensor
+    dataset_class_ids: torch.Tensor
     global_vectors: torch.Tensor
     local_tokens: torch.Tensor
     local_token_mask: torch.Tensor
@@ -37,7 +37,12 @@ class EpisodePrediction:
     proposal_boxes_xyxy: torch.Tensor
     pred_boxes_xyxy: torch.Tensor
     class_logits: torch.Tensor
+    match_logits: torch.Tensor
+    quality_logits: torch.Tensor
+    objectness_logits: torch.Tensor
     box_deltas: torch.Tensor
     scores: torch.Tensor
     prompt_memory: PromptMemory
+    counterfactual_match_logits: torch.Tensor | None = None
+    counterfactual_quality_logits: torch.Tensor | None = None
     aux_losses: dict[str, torch.Tensor] = field(default_factory=dict)
